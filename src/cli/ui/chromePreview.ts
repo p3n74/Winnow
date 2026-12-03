@@ -143,7 +143,8 @@ class CdpConnection {
   close(): void {
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
-      pending.reject(new Error("CDP closed"));
+      // Resolve so fire-and-forget CDP calls do not surface unhandled rejections on teardown.
+      pending.resolve(undefined);
     }
     this.pending.clear();
     try {
@@ -289,14 +290,8 @@ export class HostChromePreview {
       };
       await cdp.send("Page.enable");
       await cdp.send("Runtime.enable");
+      // setViewport starts the screencast; do not start it again here.
       await session.setViewport(1280, 800);
-      await cdp.send("Page.startScreencast", {
-        format: "jpeg",
-        quality: 55,
-        maxWidth: 1280,
-        maxHeight: 800,
-        everyNthFrame: 1,
-      });
       child.on("exit", () => {
         void session.cleanupFiles();
       });
@@ -318,7 +313,7 @@ export class HostChromePreview {
     }
     const frame = params as { data?: string; sessionId?: number; metadata?: ChromeFrameMetadata };
     if (typeof frame.sessionId === "number") {
-      void this.cdp.send("Page.screencastFrameAck", { sessionId: frame.sessionId });
+      void this.cdp.send("Page.screencastFrameAck", { sessionId: frame.sessionId }).catch(() => undefined);
     }
     if (typeof frame.data === "string") {
       if (frame.metadata && typeof frame.metadata.deviceWidth === "number") {
@@ -348,6 +343,8 @@ export class HostChromePreview {
       deviceScaleFactor: 1,
       mobile: false,
     });
+    // Chrome rejects a second start while one is active; stop first on resize.
+    await this.cdp.send("Page.stopScreencast").catch(() => undefined);
     await this.cdp.send("Page.startScreencast", {
       format: "jpeg",
       quality: 55,
