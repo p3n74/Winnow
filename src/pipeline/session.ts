@@ -4,6 +4,7 @@ import { createTranslator } from "../translator/factory.js";
 import { runCursorAgent } from "../cursor/runCursor.js";
 import { SessionLogger } from "../logging/sessionLogger.js";
 import { ensureHeadlessPrintArgs } from "../cli/ui/sessionDto.js";
+import { isCursorChatSessionId } from "../cursor/sessionUtils.js";
 
 type SessionOptions = {
   config: WinnowConfig;
@@ -170,7 +171,7 @@ export function getEffectiveArgs(
   isInteractiveLoop: boolean,
 ): string[] {
   let effectiveArgs = [...args];
-  if (config.sessionId) {
+  if (config.sessionId && isCursorChatSessionId(config.sessionId)) {
     if (!effectiveArgs.includes("--resume")) {
       effectiveArgs.push("--resume", config.sessionId);
     }

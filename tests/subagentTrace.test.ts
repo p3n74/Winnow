@@ -1,4 +1,4 @@
-import { mkdir, writeFile, mkdtemp } from "node:fs/promises";
+import { appendFile, mkdir, writeFile, mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
@@ -104,5 +104,39 @@ describe("readCursorSubagentTraces", () => {
     expect(traces[1]?.summary).toBe("Oval guide is in place.");
     expect(await countCursorSubagentFiles("/tmp/unused", chatId)).toBe(0);
     expect(await countCursorSubagentFiles("/tmp/unused", chatId, root)).toBe(2);
+  });
+
+  it("reads only the appended bytes on the next poll", async () => {
+    const root = await mkdtemp(join(tmpdir(), "winnow-subagent-append-"));
+    const chatId = "22222222-2222-2222-2222-222222222222";
+    const dir = join(root, chatId, "subagents");
+    await mkdir(dir, { recursive: true });
+    const file = join(dir, "cccccccc-cccc-cccc-cccc-cccccccccccc.jsonl");
+    const first = JSON.stringify({
+      role: "assistant",
+      message: { content: [{ type: "text", text: "First step." }] },
+    });
+    await writeFile(file, `${first}\n`, "utf8");
+    const opened = await readCursorSubagentTraces({
+      workspaceRoot: "/tmp/unused",
+      cursorSessionId: chatId,
+      transcriptsRoot: root,
+    });
+    expect(opened[0]?.steps?.map((step) => step.label)).toEqual(["First step."]);
+
+    await appendFile(
+      file,
+      `${JSON.stringify({
+        role: "assistant",
+        message: { content: [{ type: "text", text: "Second step." }] },
+      })}\n`,
+      "utf8",
+    );
+    const grown = await readCursorSubagentTraces({
+      workspaceRoot: "/tmp/unused",
+      cursorSessionId: chatId,
+      transcriptsRoot: root,
+    });
+    expect(grown[0]?.steps?.map((step) => step.label)).toEqual(["First step.", "Second step."]);
   });
 });

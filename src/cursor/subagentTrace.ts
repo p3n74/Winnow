@@ -1,4 +1,4 @@
-import { readdir, readFile, stat } from "node:fs/promises";
+import { open, readdir, readFile, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { agentTranscriptDirForWorkspaceRoot } from "./sessionUtils.js";
 import type { LiveSubagentRow, SubagentTraceStep } from "./subagents.js";
@@ -123,17 +123,35 @@ function messageContent(row: Record<string, unknown>): unknown {
   return row.content;
 }
 
-/**
- * Turn one Cursor subagent jsonl transcript into a short work log.
- * The last assistant turn that still contains a tool call is treated as in progress.
- */
-export function parseSubagentTranscript(jsonl: string): ParsedTranscript {
-  const steps: SubagentTraceStep[] = [];
-  let promptHead = "";
-  let lastAssistantSteps: SubagentTraceStep[] = [];
-  let sawAssistant = false;
+type TraceCacheEntry = {
+  size: number;
+  mtimeMs: number;
+  pending: string;
+  promptHead: string;
+  steps: SubagentTraceStep[];
+  lastAssistantSteps: SubagentTraceStep[];
+  sawAssistant: boolean;
+};
 
-  for (const rawLine of jsonl.split(/\n/)) {
+const traceCache = new Map<string, TraceCacheEntry>();
+
+function emptyTraceCache(size: number, mtimeMs: number): TraceCacheEntry {
+  return {
+    size,
+    mtimeMs,
+    pending: "",
+    promptHead: "",
+    steps: [],
+    lastAssistantSteps: [],
+    sawAssistant: false,
+  };
+}
+
+function foldTranscriptText(entry: TraceCacheEntry, text: string): void {
+  const combined = entry.pending + text;
+  const lines = combined.split("\n");
+  entry.pending = combined.endsWith("\n") ? "" : (lines.pop() ?? "");
+  for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) {
       continue;
@@ -149,8 +167,8 @@ export function parseSubagentTranscript(jsonl: string): ParsedTranscript {
     }
     const role = asString(row.role);
     const content = messageContent(row);
-    if (role === "user" && !promptHead) {
-      promptHead = textFromContent(content).slice(0, 500);
+    if (role === "user" && !entry.promptHead) {
+      entry.promptHead = textFromContent(content).slice(0, 500);
       continue;
     }
     if (role !== "assistant") {
@@ -160,14 +178,42 @@ export function parseSubagentTranscript(jsonl: string): ParsedTranscript {
     if (!turn.length) {
       continue;
     }
-    sawAssistant = true;
-    lastAssistantSteps = turn;
-    steps.push(...turn);
+    entry.sawAssistant = true;
+    entry.lastAssistantSteps = turn;
+    entry.steps.push(...turn);
   }
+}
 
-  const lastHasTool = lastAssistantSteps.some((step) => step.kind === "tool");
-  const status: "running" | "done" = sawAssistant && !lastHasTool ? "done" : "running";
-  return { promptHead, steps, status };
+function flushPendingIfJson(entry: TraceCacheEntry): void {
+  const line = entry.pending.trim();
+  if (!line) {
+    return;
+  }
+  try {
+    JSON.parse(line);
+  } catch {
+    return;
+  }
+  const saved = entry.pending;
+  entry.pending = "";
+  foldTranscriptText(entry, `${saved}\n`);
+}
+
+function parsedFromCache(entry: TraceCacheEntry): ParsedTranscript {
+  const lastHasTool = entry.lastAssistantSteps.some((step) => step.kind === "tool");
+  const status: "running" | "done" = entry.sawAssistant && !lastHasTool ? "done" : "running";
+  return { promptHead: entry.promptHead, steps: entry.steps, status };
+}
+
+/**
+ * Turn one Cursor subagent jsonl transcript into a short work log.
+ * The last assistant turn that still contains a tool call is treated as in progress.
+ */
+export function parseSubagentTranscript(jsonl: string): ParsedTranscript {
+  const entry = emptyTraceCache(0, 0);
+  foldTranscriptText(entry, jsonl.endsWith("\n") || jsonl.length === 0 ? jsonl : `${jsonl}\n`);
+  flushPendingIfJson(entry);
+  return parsedFromCache(entry);
 }
 
 export function subagentTranscriptDir(
@@ -220,7 +266,7 @@ export async function readCursorSubagentTraces(input: {
       const file = join(dir, name);
       try {
         const info = await stat(file);
-        return { file, name, stamp: info.birthtimeMs || info.mtimeMs };
+        return { file, name, stamp: info.birthtimeMs || info.mtimeMs, size: info.size, mtimeMs: info.mtimeMs };
       } catch {
         return null;
       }
@@ -235,17 +281,37 @@ export async function readCursorSubagentTraces(input: {
     if (!entry) {
       continue;
     }
-    let raw = "";
+    let cached = traceCache.get(entry.file);
     try {
-      raw = await readFile(entry.file, { encoding: "utf8" });
-      if (raw.length > MAX_FILE_BYTES) {
-        // Keep the opening prompt (for the title) and the latest turns (for the live log).
-        raw = `${raw.slice(0, 20_000)}\n${raw.slice(-MAX_FILE_BYTES)}`;
+      if (cached && cached.size === entry.size && cached.mtimeMs === entry.mtimeMs) {
+        flushPendingIfJson(cached);
+      } else if (cached && entry.size > cached.size) {
+        const handle = await open(entry.file, "r");
+        try {
+          const length = entry.size - cached.size;
+          const buf = Buffer.alloc(length);
+          await handle.read(buf, 0, length, cached.size);
+          foldTranscriptText(cached, buf.toString("utf8"));
+          cached.size = entry.size;
+          cached.mtimeMs = entry.mtimeMs;
+          flushPendingIfJson(cached);
+        } finally {
+          await handle.close();
+        }
+      } else {
+        let raw = await readFile(entry.file, { encoding: "utf8" });
+        if (raw.length > MAX_FILE_BYTES) {
+          raw = `${raw.slice(0, 20_000)}\n${raw.slice(-MAX_FILE_BYTES)}`;
+        }
+        cached = emptyTraceCache(entry.size, entry.mtimeMs);
+        foldTranscriptText(cached, raw.endsWith("\n") || raw.length === 0 ? raw : `${raw}\n`);
+        flushPendingIfJson(cached);
+        traceCache.set(entry.file, cached);
       }
     } catch {
       continue;
     }
-    const parsed = parseSubagentTranscript(raw);
+    const parsed = parsedFromCache(cached);
     const id = entry.name.replace(/\.jsonl$/i, "");
     const titled = titles[index] || "";
     const name = titled || nameFromPrompt(parsed.promptHead);

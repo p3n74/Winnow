@@ -338,6 +338,31 @@ export class ProjectGraphService {
     return { center, nodes, edges };
   }
 
+  /** Project node, its modules, and the edges whose both ends are in that set. */
+  technicalSeed(projectRoot: string): { nodes: GraphNode[]; edges: GraphEdge[] } {
+    const db = this.ensureDb(projectRoot);
+    const nodeSql = `SELECT id, kind, name, path, signature, summary_en AS summaryEn, description_en AS descriptionEn, detail_level AS detailLevel,
+         tags_json AS tagsJson, state, confidence, created_at AS createdAt, updated_at AS updatedAt
+         FROM nodes WHERE kind = ? ORDER BY name ASC, id ASC LIMIT ?`;
+    const projects = db.prepare(nodeSql).all("Project", 1) as GraphNode[];
+    const modules = db.prepare(nodeSql).all("Module", 80) as GraphNode[];
+    const nodes = [...projects, ...modules];
+    if (nodes.length === 0) {
+      return { nodes: [], edges: [] };
+    }
+    const ids = nodes.map((node) => node.id);
+    const placeholders = ids.map(() => "?").join(",");
+    const edges = db
+      .prepare(
+        `SELECT id, from_id AS fromId, to_id AS toId, kind, summary_en AS summaryEn, weight, state, confidence,
+         evidence_json AS evidenceJson, created_at AS createdAt, updated_at AS updatedAt
+         FROM edges WHERE from_id IN (${placeholders}) AND to_id IN (${placeholders})
+         ORDER BY kind ASC, from_id ASC, to_id ASC LIMIT 2000`,
+      )
+      .all(...ids, ...ids) as GraphEdge[];
+    return { nodes, edges };
+  }
+
   applyCorrections(projectRoot: string, operations: GraphCorrectionOp[]): {
     ok: true;
     applied: number;

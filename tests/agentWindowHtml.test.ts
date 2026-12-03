@@ -35,6 +35,7 @@ describe("buildAgentWindowPageHtml", () => {
 
   it("continues via stored Cursor UUID instead of injecting Winnow ids into --resume args", () => {
     const html = buildAgentWindowPageHtml(undefined);
+    expect(html).toContain("const continueThis = !draftThread && continueMode;");
     expect(html).toContain("cursorSessionId: continueThis");
     expect(html).toContain("rememberCursorSessionId");
     expect(html).toContain("Continue uses Cursor");

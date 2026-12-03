@@ -1,5 +1,5 @@
 {
-  "scannedAt": "2026-10-06T11:20:50.030Z",
+  "scannedAt": "2026-11-30T07:27:27.843Z",
   "root": "/Users/bastionii/Documents/Github/winnow",
   "files": [
     {
@@ -20,7 +20,7 @@
     {
       "relPath": "docs/architecture.md",
       "kind": "md",
-      "size": 1930
+      "size": 2096
     },
     {
       "relPath": "docs/audit-fix-plan.md",
@@ -68,6 +68,11 @@
       "size": 1942
     },
     {
+      "relPath": "docs/mcp.md",
+      "kind": "md",
+      "size": 1529
+    },
+    {
       "relPath": "docs/modes-and-commands-plan.md",
       "kind": "md",
       "size": 24135
@@ -90,7 +95,7 @@
     {
       "relPath": "README.md",
       "kind": "md",
-      "size": 14083
+      "size": 14377
     }
   ]
 }

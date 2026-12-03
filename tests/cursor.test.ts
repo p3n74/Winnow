@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { Writable } from "node:stream";
 import { runCursorAgent } from "../src/cursor/runCursor.js";
-import { cursorProjectIdFromWorkspaceRoot, isCursorChatSessionId, resolveCursorResumeId } from "../src/cursor/sessionUtils.js";
+import {
+  cursorProjectIdFromWorkspaceRoot,
+  isCursorChatSessionId,
+  isSafeSessionId,
+  isTranscriptDirAllowed,
+  resolveCursorResumeId,
+  sessionRecordFilePath,
+} from "../src/cursor/sessionUtils.js";
 
 class BufferWritable extends Writable {
   public data = "";
@@ -15,6 +22,25 @@ describe("isCursorChatSessionId", () => {
   it("accepts Cursor UUIDs and rejects Winnow local ids", () => {
     expect(isCursorChatSessionId("c6b62c6f-7ead-4fd6-9922-e952131177ff")).toBe(true);
     expect(isCursorChatSessionId("1787838900103-zxugon")).toBe(false);
+  });
+});
+
+describe("isSafeSessionId", () => {
+  it("rejects path traversal and accepts generated ids", () => {
+    expect(isSafeSessionId("1787838900103-zxugon")).toBe(true);
+    expect(isSafeSessionId("c6b62c6f-7ead-4fd6-9922-e952131177ff")).toBe(true);
+    expect(isSafeSessionId("../../package")).toBe(false);
+    expect(isSafeSessionId("a/b")).toBe(false);
+    expect(isSafeSessionId("a\\b")).toBe(false);
+    expect(() => sessionRecordFilePath("/tmp/sessions", "../../package")).toThrow(/invalid session id/);
+  });
+});
+
+describe("isTranscriptDirAllowed", () => {
+  it("allows the transcript dir and refuses a sibling", () => {
+    expect(isTranscriptDirAllowed("/tmp/proj/agent-transcripts", ["/tmp/proj/agent-transcripts"])).toBe(true);
+    expect(isTranscriptDirAllowed("/tmp/proj/agent-transcripts/nested", ["/tmp/proj/agent-transcripts"])).toBe(true);
+    expect(isTranscriptDirAllowed("/tmp/other", ["/tmp/proj/agent-transcripts"])).toBe(false);
   });
 });
 

@@ -312,3 +312,27 @@ describe("businessLogicGraph topologicalHintIds", () => {
     db.close();
   });
 });
+
+describe("technicalSeed", () => {
+  it("returns the project, its modules, and only edges inside that set", async () => {
+    const dir = await tmpProject();
+    const db = openProjectGraphDb(dir);
+    replaceInferredGraph(
+      db,
+      [
+        sampleNode({ id: "project::app", kind: "Project", name: "App" }),
+        sampleNode({ id: "module::src", kind: "Module", name: "src" }),
+        sampleNode({ id: "file::a", kind: "File", name: "a.ts", path: "src/a.ts" }),
+      ],
+      [
+        sampleEdge("project::app", "contains", "module::src"),
+        sampleEdge("module::src", "contains", "file::a"),
+      ],
+      NOW,
+    );
+    const seed = new ProjectGraphService().technicalSeed(dir);
+    expect(seed.nodes.map((node) => node.id).sort()).toEqual(["module::src", "project::app"]);
+    expect(seed.edges.map((edge) => edge.id)).toEqual(["project::app::contains::module::src"]);
+    db.close();
+  });
+});

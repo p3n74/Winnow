@@ -36,6 +36,16 @@ describe("getEffectiveArgs", () => {
     ]);
   });
 
+  it("does not pass a Winnow local id to --resume", () => {
+    expect(getEffectiveArgs({ ...baseConfig, sessionId: "1787838900103-zxugon" }, [], false)).toEqual([]);
+  });
+
+  it("resumes only a Cursor chat UUID", () => {
+    expect(
+      getEffectiveArgs({ ...baseConfig, sessionId: "c6b62c6f-7ead-4fd6-9922-e952131177ff" }, [], false),
+    ).toEqual(["--resume", "c6b62c6f-7ead-4fd6-9922-e952131177ff", "--print", "--trust", "--approve-mcps"]);
+  });
+
   it("adds print + headless MCP flags for interactive loop sessions", () => {
     expect(getEffectiveArgs(baseConfig, [], true)).toEqual([
       "--print",

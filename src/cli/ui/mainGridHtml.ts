@@ -146,6 +146,32 @@ export function buildMainTerminalHtml(token?: string): string {
       }
       .reconnect:hover { border-color: var(--line); background: var(--panel2); color: var(--text-strong); }
       .term { width: 100%; height: 100%; overflow: hidden; background: var(--bg); padding: 4px; }
+      .pane.isKeyFocused { box-shadow: inset 0 0 0 1px rgba(34, 211, 238, 0.85); }
+      body:has(.pane.isKeyFocused) .pane:not(.isKeyFocused) { filter: brightness(0.8); }
+      .pane2TermRoot { flex: 1; min-width: 0; min-height: 0; width: 100%; height: 100%; display: flex; }
+      .termSplit { display: flex; flex: 1 1 0; min-width: 0; min-height: 0; gap: 1px; background: var(--line); }
+      .termSplit.dirRow { flex-direction: row; }
+      .termSplit.dirCol { flex-direction: column; }
+      .termLeaf { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; display: flex; background: var(--bg); }
+      .termLeaf.isActive { box-shadow: inset 0 0 0 1px rgba(34, 211, 238, 0.85); }
+      .termLeaf .term { flex: 1; min-width: 0; min-height: 0; }
+      .termLeafClose {
+        position: absolute;
+        top: 4px;
+        right: 6px;
+        z-index: 2;
+        border: 1px solid var(--line);
+        background: var(--panel);
+        color: var(--text-strong);
+        border-radius: var(--radius-sm);
+        width: 18px;
+        height: 18px;
+        line-height: 16px;
+        padding: 0;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .termLeafClose:hover { color: var(--text-neon); }
       .cursorHost { width: 100%; height: 100%; border: 0; background: var(--bg); }
       .paneTabs { display: flex; gap: 4px; align-items: center; }
       .paneTab {
@@ -1322,8 +1348,8 @@ export function buildMainTerminalHtml(token?: string): string {
                   <button type="button" class="paneTab" role="tab" aria-selected="false" data-pane1-tab="trace" id="pane1TabTrace">Trace <span id="pane1TraceCount" class="muted"></span></button>
                   <button type="button" class="paneTab" role="tab" aria-selected="false" data-pane1-tab="docs" id="pane1TabDocs">Docs</button>
                 </div>
-                <button type="button" class="reconnect" id="btnPane1Expand" aria-pressed="false" title="Hide panes 3, 4, and 5 and use their space">Fullscreen</button>
-                <button type="button" class="reconnect" id="reconnectPane1" data-pane="1">Reconnect</button>
+                <button type="button" class="reconnect" id="btnPane1Expand" aria-pressed="false" title="Hide panes 3, 4, and 5 and use their space (\u2318E)">Fullscreen</button>
+                <button type="button" class="reconnect" id="reconnectPane1" data-pane="1" title="Reconnect (\u2318S)">Reconnect</button>
               </div>
             </div>
             <div class="pane1Body">
@@ -1355,10 +1381,10 @@ export function buildMainTerminalHtml(token?: string): string {
         </div>
         <div id="gridLeftBottom" class="leftBottom">
           <div class="leftBottomLeft">
-            <div id="pane3Wrap" class="pane"><div class="paneInner"><div class="paneHead"><span class="paneTitle">3 Monitor <span class="paneCmd">htop</span></span><button class="reconnect" data-pane="3">Reconnect</button></div><div id="pane3" class="term"></div></div></div>
-            <div id="pane4Wrap" class="pane"><div class="paneInner"><div class="paneHead"><span class="paneTitle">4 Network <span class="paneCmd">netwatch</span></span><button class="reconnect" data-pane="4">Reconnect</button></div><div id="pane4" class="term"></div></div></div>
+            <div id="pane3Wrap" class="pane"><div class="paneInner"><div class="paneHead"><span class="paneTitle">3 Monitor <span class="paneCmd">htop</span></span><button class="reconnect" data-pane="3" title="Reconnect (\u2318S)">Reconnect</button></div><div id="pane3" class="term"></div></div></div>
+            <div id="pane4Wrap" class="pane"><div class="paneInner"><div class="paneHead"><span class="paneTitle">4 Network <span class="paneCmd">netwatch</span></span><button class="reconnect" data-pane="4" title="Reconnect (\u2318S)">Reconnect</button></div><div id="pane4" class="term"></div></div></div>
           </div>
-          <div id="pane5Wrap" class="pane"><div class="paneInner"><div class="paneHead"><span class="paneTitle">5 Terminal <span class="paneCmd">shell</span></span><button class="reconnect" data-pane="5">Reconnect</button></div><div id="pane5" class="term"></div></div></div>
+          <div id="pane5Wrap" class="pane"><div class="paneInner"><div class="paneHead"><span class="paneTitle">5 Terminal <span class="paneCmd">shell</span></span><button class="reconnect" data-pane="5" title="Reconnect (\u2318S)">Reconnect</button></div><div id="pane5" class="term"></div></div></div>
         </div>
       </div>
       <div id="pane2Wrap" class="pane">
@@ -1375,7 +1401,7 @@ export function buildMainTerminalHtml(token?: string): string {
                 <button type="button" class="paneTab" role="tab" aria-selected="false" data-pane2-tab="processes" id="pane2TabProcesses">Processes</button>
                 <button type="button" class="paneTab" role="tab" aria-selected="false" data-pane2-tab="scripts" id="pane2TabScripts">Scripts</button>
               </div>
-              <button type="button" class="reconnect" id="reconnectPane2" data-pane="2" hidden>Reconnect</button>
+              <button type="button" class="reconnect" id="reconnectPane2" data-pane="2" title="Reconnect (\u2318S)" hidden>Reconnect</button>
             </div>
           </div>
           <div class="pane2Body">
@@ -1411,8 +1437,8 @@ export function buildMainTerminalHtml(token?: string): string {
                 <iframe id="webFrame" class="webFrame" title="Host web preview"></iframe>
               </div>
             </div>
-            <div id="pane2TerminalWrap" class="pane2View isHidden" aria-hidden="true">
-              <div id="pane2term" class="term"></div>
+            <div id="pane2TerminalWrap" class="pane2View isHidden" aria-hidden="true" title="⌘D split side by side · ⌘⇧D split above and below · ⌘[ previous split · ⌘] next split">
+              <div id="pane2termRoot" class="pane2TermRoot"></div>
             </div>
             <div id="pane2Graph" class="pane2View isHidden graphRoot" aria-hidden="true">
               <div class="graphToolbar">
@@ -1692,6 +1718,11 @@ export function buildMainTerminalHtml(token?: string): string {
       const panes = ["1","3","4","5","6"];
       const paneState = new Map();
       const PANE2_ID = "2";
+      let pane2Tree = { type: "leaf", id: "2" };
+      let pane2ActiveId = "2";
+      let pane2SplitSeq = 0;
+      let paneCycleArmed = false;
+      let paneCycleTarget = { kind: "grid", id: "1" };
       const PLAN_SELECTION_KEY = "winnow-active-plan-id";
 ${clientApiJavaScript()}
       function wsPath(paneId){
@@ -1940,9 +1971,141 @@ ${clientApiJavaScript()}
         ws.addEventListener("error",()=>{ term.write("\\r\\n\\x1b[31m[connection error]\\x1b[0m\\r\\n"); });
         term.onData((data)=>{ if(ws.readyState===WebSocket.OPEN){ ws.send(JSON.stringify({type:"input",data})); }});
       }
-      function openPane2Terminal(){
-        const mount = document.getElementById("pane2term");
-        if(!mount || paneState.has(PANE2_ID)){ return; }
+      function pane2StateKey(leafId){
+        return leafId === "2" ? PANE2_ID : ("2s:" + leafId);
+      }
+      function pane2SocketId(leafId){
+        return leafId === "2" ? PANE2_ID : ("2s/" + leafId);
+      }
+      function countPane2Leaves(node){
+        if(!node){ return 0; }
+        if(node.type === "leaf"){ return 1; }
+        let total = 0;
+        for(let i = 0; i < node.children.length; i++){ total += countPane2Leaves(node.children[i]); }
+        return total;
+      }
+      function firstPane2Leaf(node){
+        if(!node){ return null; }
+        if(node.type === "leaf"){ return node; }
+        for(let i = 0; i < node.children.length; i++){
+          const found = firstPane2Leaf(node.children[i]);
+          if(found){ return found; }
+        }
+        return null;
+      }
+      function findPane2Leaf(node, id, parent){
+        if(!node){ return null; }
+        if(node.type === "leaf"){
+          return node.id === id ? { node: node, parent: parent } : null;
+        }
+        for(let i = 0; i < node.children.length; i++){
+          const found = findPane2Leaf(node.children[i], id, node);
+          if(found){ return found; }
+        }
+        return null;
+      }
+      function focusPane2Leaf(leafId){
+        pane2ActiveId = leafId;
+        document.querySelectorAll("#pane2termRoot .termLeaf").forEach(function(el){
+          el.classList.toggle("isActive", el.id === "pane2leaf-" + leafId);
+        });
+        const cur = paneState.get(pane2StateKey(leafId));
+        if(cur && cur.term){ cur.term.focus(); }
+      }
+      function focusPane2ShellBy(step){
+        const ids = [];
+        (function walk(node){
+          if(!node){ return; }
+          if(node.type === "leaf"){
+            ids.push(node.id);
+            return;
+          }
+          if(node.type === "split" && node.children){
+            for(let i = 0; i < node.children.length; i++){ walk(node.children[i]); }
+          }
+        })(pane2Tree);
+        if(ids.length < 2){ return; }
+        let index = ids.indexOf(pane2ActiveId);
+        if(index < 0){ index = 0; }
+        const nextId = ids[(index + step + ids.length) % ids.length];
+        paneCycleTarget = { kind: "shell", id: nextId };
+        document.querySelectorAll(".pane").forEach(function(el){ el.classList.remove("isKeyFocused"); });
+        const wrap = document.getElementById("pane2Wrap");
+        if(wrap){ wrap.classList.add("isKeyFocused"); }
+        focusPane2Leaf(nextId);
+      }
+      function renderPane2Node(node){
+        if(node.type === "leaf"){
+          let el = document.getElementById("pane2leaf-" + node.id);
+          if(!el){
+            el = document.createElement("div");
+            el.id = "pane2leaf-" + node.id;
+            el.className = "termLeaf";
+            const mount = document.createElement("div");
+            mount.className = "term";
+            mount.id = "pane2term-" + node.id;
+            el.appendChild(mount);
+            el.addEventListener("mousedown", function(){
+              pane2ActiveId = node.id;
+              document.querySelectorAll("#pane2termRoot .termLeaf").forEach(function(other){
+                other.classList.toggle("isActive", other === el);
+              });
+            });
+          }
+          el.classList.toggle("isActive", node.id === pane2ActiveId);
+          return el;
+        }
+        const wrap = document.createElement("div");
+        wrap.className = "termSplit " + (node.dir === "col" ? "dirCol" : "dirRow");
+        for(let i = 0; i < node.children.length; i++){
+          wrap.appendChild(renderPane2Node(node.children[i]));
+        }
+        return wrap;
+      }
+      function mountPane2Leaves(node){
+        if(!node){ return; }
+        if(node.type === "leaf"){
+          openPane2Leaf(node.id);
+          return;
+        }
+        for(let i = 0; i < node.children.length; i++){ mountPane2Leaves(node.children[i]); }
+      }
+      function renderPane2Tree(){
+        const root = document.getElementById("pane2termRoot");
+        if(!root){ return; }
+        root.replaceChildren(renderPane2Node(pane2Tree));
+        mountPane2Leaves(pane2Tree);
+        syncPane2CloseButtons();
+      }
+      function syncPane2CloseButtons(){
+        const multiple = countPane2Leaves(pane2Tree) > 1;
+        document.querySelectorAll("#pane2termRoot .termLeaf").forEach(function(el){
+          let btn = el.querySelector(".termLeafClose");
+          if(!multiple){
+            if(btn){ btn.remove(); }
+            return;
+          }
+          if(btn){ return; }
+          btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "termLeafClose";
+          btn.textContent = "×";
+          btn.title = "Close split";
+          btn.setAttribute("aria-label", "Close split");
+          btn.addEventListener("mousedown", function(ev){ ev.stopPropagation(); });
+          btn.addEventListener("click", function(ev){
+            ev.preventDefault();
+            ev.stopPropagation();
+            closePane2Leaf(el.id.replace("pane2leaf-", ""));
+          });
+          el.appendChild(btn);
+        });
+      }
+      function openPane2Leaf(leafId){
+        const key = pane2StateKey(leafId);
+        if(paneState.has(key)){ return; }
+        const mount = document.getElementById("pane2term-" + leafId);
+        if(!mount){ return; }
         mount.innerHTML = "";
         const term = new Terminal({
           cursorBlink:true,
@@ -1953,13 +2116,88 @@ ${clientApiJavaScript()}
         term.loadAddon(fit);
         term.open(mount);
         fit.fit();
-        const ws = new WebSocket(wsPath(PANE2_ID));
-        paneState.set(PANE2_ID,{term,fit,ws});
+        const ws = new WebSocket(wsPath(pane2SocketId(leafId)));
+        paneState.set(key,{term,fit,ws,leafId:leafId});
         ws.addEventListener("open",()=>{ ws.send(JSON.stringify({type:"resize",cols:term.cols,rows:term.rows})); });
         ws.addEventListener("message",(event)=>{ if(typeof event.data==="string"){ term.write(event.data); }});
         ws.addEventListener("close",()=>{ term.write("\\r\\n\\x1b[33m[connection closed]\\x1b[0m\\r\\n"); });
         ws.addEventListener("error",()=>{ term.write("\\r\\n\\x1b[31m[connection error]\\x1b[0m\\r\\n"); });
         term.onData((data)=>{ if(ws.readyState===WebSocket.OPEN){ ws.send(JSON.stringify({type:"input",data})); }});
+      }
+      function openPane2Terminal(){
+        if(!document.getElementById("pane2termRoot")){ return; }
+        renderPane2Tree();
+      }
+      function splitPane2(dir){
+        const activeId = pane2ActiveId || "2";
+        const located = findPane2Leaf(pane2Tree, activeId, null);
+        if(!located){ return; }
+        pane2SplitSeq += 1;
+        const newId = "s" + pane2SplitSeq.toString(36) + Math.random().toString(36).slice(2, 8);
+        const replacement = {
+          type: "split",
+          dir: dir === "col" ? "col" : "row",
+          children: [located.node, { type: "leaf", id: newId }]
+        };
+        if(!located.parent){
+          pane2Tree = replacement;
+        } else {
+          const idx = located.parent.children.indexOf(located.node);
+          if(idx >= 0){ located.parent.children[idx] = replacement; }
+        }
+        pane2ActiveId = newId;
+        renderPane2Tree();
+        requestAnimationFrame(function(){
+          resizeAll();
+          focusPane2Leaf(newId);
+        });
+      }
+      function destroyPane2Leaf(leafId){
+        const key = pane2StateKey(leafId);
+        const cur = paneState.get(key);
+        if(cur && cur.ws){
+          try { cur.ws.close(); } catch(_e) {}
+        }
+        paneState.delete(key);
+        const el = document.getElementById("pane2leaf-" + leafId);
+        if(el){ el.remove(); }
+      }
+      function replacePane2Node(target, next){
+        if(pane2Tree === target){
+          pane2Tree = next;
+          return;
+        }
+        function walk(node){
+          if(!node || node.type === "leaf"){ return false; }
+          for(let i = 0; i < node.children.length; i++){
+            if(node.children[i] === target){
+              node.children[i] = next;
+              return true;
+            }
+            if(walk(node.children[i])){ return true; }
+          }
+          return false;
+        }
+        walk(pane2Tree);
+      }
+      function closePane2Leaf(leafId){
+        if(countPane2Leaves(pane2Tree) < 2){ return; }
+        const located = findPane2Leaf(pane2Tree, leafId, null);
+        if(!located || !located.parent){ return; }
+        const parent = located.parent;
+        const remaining = parent.children.filter(function(child){ return child !== located.node; });
+        const next = remaining.length === 1 ? remaining[0] : { type: "split", dir: parent.dir, children: remaining };
+        replacePane2Node(parent, next);
+        destroyPane2Leaf(leafId);
+        if(!findPane2Leaf(pane2Tree, pane2ActiveId, null)){
+          const first = firstPane2Leaf(pane2Tree);
+          pane2ActiveId = first ? first.id : "2";
+        }
+        renderPane2Tree();
+        requestAnimationFrame(function(){
+          resizeAll();
+          focusPane2Leaf(pane2ActiveId);
+        });
       }
       function resizeAll(){
         panes.forEach((paneId)=>{
@@ -1971,13 +2209,14 @@ ${clientApiJavaScript()}
             current.ws.send(JSON.stringify({type:"resize",cols:current.term.cols,rows:current.term.rows}));
           }
         });
-        const p2 = paneState.get(PANE2_ID);
-        if(p2){
-          p2.fit.fit();
-          if(p2.ws.readyState===WebSocket.OPEN){
-            p2.ws.send(JSON.stringify({type:"resize",cols:p2.term.cols,rows:p2.term.rows}));
+        paneState.forEach(function(current, key){
+          if(key !== PANE2_ID && String(key).indexOf("2s:") !== 0){ return; }
+          if(!current){ return; }
+          current.fit.fit();
+          if(current.ws.readyState===WebSocket.OPEN){
+            current.ws.send(JSON.stringify({type:"resize",cols:current.term.cols,rows:current.term.rows}));
           }
-        }
+        });
       }
       function formatPane1TraceTime(ts){
         const d = ts ? new Date(ts) : new Date();
@@ -2218,7 +2457,7 @@ ${clientApiJavaScript()}
         if(btn){
           btn.textContent = pane1Expanded ? "Restore" : "Fullscreen";
           btn.setAttribute("aria-pressed", pane1Expanded ? "true" : "false");
-          btn.title = pane1Expanded ? "Show panes 3, 4, and 5 again" : "Hide panes 3, 4, and 5 and use their space";
+          btn.title = pane1Expanded ? "Show panes 3, 4, and 5 again (\u2318E)" : "Hide panes 3, 4, and 5 and use their space (\u2318E)";
         }
         try { localStorage.setItem("winnow.pane1Expanded", pane1Expanded ? "1" : "0"); } catch {}
         requestAnimationFrame(()=>{
@@ -2303,8 +2542,7 @@ ${clientApiJavaScript()}
           openPane2Terminal();
           requestAnimationFrame(()=>{
             resizeAll();
-            const cur = paneState.get(PANE2_ID);
-            if(cur && cur.term){ cur.term.focus(); }
+            focusPane2Leaf(pane2ActiveId || "2");
           });
         }
         if(isGraph){
@@ -3934,39 +4172,14 @@ ${clientApiJavaScript()}
         } else if(!summaryRes || !summaryRes.ok){
           return { ok: false, nodes: [], edges: [], error: (summaryRes && summaryRes.error) || "summary unavailable" };
         }
-        const projectRes = await apiJson("/api/graph/nodes?kind=Project&limit=5");
-        const moduleRes = await apiJson("/api/graph/nodes?kind=Module&limit=80");
-        const projectNode = (projectRes && projectRes.ok && (projectRes.nodes || [])[0]) || null;
-        const moduleNodes = (moduleRes && moduleRes.ok ? (moduleRes.nodes || []) : [])
-          .filter((n)=>n && n.id)
-          .sort((a,b)=>{
-            const byName = String(a.name || a.path || a.id).localeCompare(String(b.name || b.path || b.id));
-            return byName || String(a.id).localeCompare(String(b.id));
-          });
-        if(!projectNode && !moduleNodes.length){
-          return { ok: true, nodes: [], edges: [], error: null };
+        const seedRes = await apiJson("/api/graph/technical-seed");
+        if(!seedRes || !seedRes.ok){
+          return { ok: false, nodes: [], edges: [], error: (seedRes && seedRes.error) || "technical seed unavailable" };
         }
-        let merged = mergeGraphData([], [], projectNode ? [projectNode].concat(moduleNodes) : moduleNodes, []);
-        graphNodeCache = { nodes: merged.nodes, edges: merged.edges };
-        async function mergeSeedNeighbors(node){
-          const res = await apiJson("/api/graph/node/" + encodeURIComponent(node.id) + "/neighbors");
-          if(!res || !res.ok){ return false; }
-          merged = mergeGraphData(merged.nodes, merged.edges, res.nodes || [], res.edges || []);
-          graphNodeCache = { nodes: merged.nodes, edges: merged.edges };
-          graphExpandedNodeIds.add(node.id);
-          return true;
-        }
-        if(projectNode){
-          await mergeSeedNeighbors(projectNode);
-        }
-        let expandedModules = 0;
-        for(const moduleNode of moduleNodes){
-          if(merged.nodes.length > 500 || expandedModules >= 24){ break; }
-          if(await mergeSeedNeighbors(moduleNode)){
-            expandedModules += 1;
-          }
-        }
-        return { ok: true, nodes: merged.nodes, edges: merged.edges, error: null };
+        const seedNodes = seedRes.nodes || [];
+        const seedEdges = seedRes.edges || [];
+        graphNodeCache = { nodes: seedNodes, edges: seedEdges };
+        return { ok: true, nodes: seedNodes, edges: seedEdges, error: null };
       }
       function collectNodeConnectionGraph(nodeId){
         const allNodes = graphNodeCache.nodes || [];
@@ -5469,12 +5682,11 @@ ${clientApiJavaScript()}
             const u = (row.querySelector(".planGhUrl")?.value || "").trim();
             if(!selectedPlanId){ return; }
             try {
-              const r = await fetch("/api/plans/" + encodeURIComponent(selectedPlanId) + "/tasks/" + encodeURIComponent(k) + "/github", {
+              const j = await apiJson("/api/plans/" + encodeURIComponent(selectedPlanId) + "/tasks/" + encodeURIComponent(k) + "/github", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ issueRef: ref || null, issueUrl: u || null }),
               });
-              const j = await r.json();
               if(j && j.ok){
                 const status = document.getElementById("planGithubStatus");
                 if(status){ status.textContent = "Saved mapping for " + k; }
@@ -5493,8 +5705,7 @@ ${clientApiJavaScript()}
       async function loadPlanGithubTasks(){
         if(!selectedPlanId){ planGithubTasks = []; renderPlanGithubTasks(); return; }
         try {
-          const r = await fetch("/api/plans/" + encodeURIComponent(selectedPlanId) + "/tasks");
-          const j = await r.json();
+          const j = await apiJson("/api/plans/" + encodeURIComponent(selectedPlanId) + "/tasks");
           if(j && j.ok && Array.isArray(j.tasks)){
             const prevSelected = new Set(planGithubTasks.filter((t)=>t.selected).map((t)=>t.key));
             planGithubTasks = j.tasks.map((t)=>({ ...t, selected: prevSelected.has(t.key) }));
@@ -5529,12 +5740,11 @@ ${clientApiJavaScript()}
         const taskKeys = planGithubTasks.filter((t)=>t.selected).map((t)=>t.key);
         if(status){ status.textContent = (dryRun ? "Dry-run sync…" : "Syncing…") + " (" + (taskKeys.length || "all") + " tasks)"; }
         try {
-          const r = await fetch("/api/plans/" + encodeURIComponent(selectedPlanId) + "/github/sync", {
+          const j = await apiJson("/api/plans/" + encodeURIComponent(selectedPlanId) + "/github/sync", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ taskKeys, repo: repo || undefined, dryRun: Boolean(dryRun) }),
           });
-          const j = await r.json();
           if(j && j.ok){
             const summary = (j.results || []).reduce((acc,x)=>{ acc[x.action] = (acc[x.action]||0)+1; return acc; }, {});
             if(status){
@@ -5555,12 +5765,11 @@ ${clientApiJavaScript()}
         if(!selectedPlanId){ return; }
         const panel = document.getElementById("planReconcilePanel");
         try {
-          const r = await fetch("/api/plans/" + encodeURIComponent(selectedPlanId) + "/reconcile", {
+          const j = await apiJson("/api/plans/" + encodeURIComponent(selectedPlanId) + "/reconcile", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ fix: Boolean(fix) }),
           });
-          const j = await r.json();
           if(!panel){ return; }
           openPlanReconcileModal();
           if(j && j.ok){
@@ -5751,8 +5960,259 @@ ${clientApiJavaScript()}
           window.parent.postMessage({ type: "winnow-hide-main-grid" }, window.location.origin);
         });
       })();
+      function shortcutPaneNumber(event){
+        const code = event.code || "";
+        let digit = "";
+        if(code.indexOf("Digit") === 0){ digit = code.slice(5); }
+        else if(code.indexOf("Numpad") === 0){ digit = code.slice(6); }
+        else if(event.key >= "1" && event.key <= "5"){ digit = event.key; }
+        if(digit < "1" || digit > "5"){ return ""; }
+        return digit;
+      }
+      function blurEmbeddedFrames(){
+        const active = document.activeElement;
+        if(active && active.tagName === "IFRAME" && active.blur){ active.blur(); }
+        document.querySelectorAll("iframe").forEach(function(frame){
+          try {
+            if(frame.contentDocument && frame.contentDocument.hasFocus()){ frame.blur(); }
+          } catch(_e) {}
+        });
+      }
+      function markPaneFocused(wrapId){
+        document.querySelectorAll(".pane").forEach(function(el){ el.classList.remove("isKeyFocused"); });
+        const wrap = document.getElementById(wrapId);
+        if(wrap){ wrap.classList.add("isKeyFocused"); }
+      }
+      function focusGridTerminal(paneId){
+        const focus = function(){
+          const session = paneState.get(paneId);
+          if(session && session.term){ session.term.focus(); }
+        };
+        blurEmbeddedFrames();
+        focus();
+        requestAnimationFrame(function(){ requestAnimationFrame(focus); });
+      }
+      function selectedPaneNumber(){
+        const focused = document.querySelector(".pane.isKeyFocused");
+        if(!focused){ return ""; }
+        if(focused.id === "pane1Wrap"){ return "1"; }
+        if(focused.id === "pane2Wrap"){ return "2"; }
+        if(focused.id === "pane3Wrap"){ return "3"; }
+        if(focused.id === "pane4Wrap"){ return "4"; }
+        if(focused.id === "pane5Wrap"){ return "5"; }
+        return "";
+      }
+      function focusPane2Surface(){
+        if(pane2Mode === "terminal"){
+          focusPane2Leaf(pane2ActiveId || "2");
+          return;
+        }
+        if(pane2Mode === "web"){
+          const canvas = document.getElementById("webChromeView");
+          const input = document.getElementById("webUrl");
+          if(canvas && !canvas.classList.contains("isHidden")){ canvas.focus(); return; }
+          if(input){ input.focus(); }
+          return;
+        }
+        const frame = document.querySelector("#pane2Workspace iframe");
+        if(frame && frame.focus){ frame.focus(); }
+      }
+      function focusPane1Surface(){
+        if(pane1Mode === "live"){
+          focusGridTerminal("6");
+          return;
+        }
+        if(pane1Mode === "browser"){
+          focusGridTerminal("1");
+        }
+      }
+      function cyclePaneTabs(pane){
+        if(pane === "1"){
+          const order = ["browser", "live", "trace", "docs"];
+          const idx = order.indexOf(pane1Mode);
+          const next = order[(idx + 1) % order.length];
+          setPane1Tab(next);
+          markPaneFocused("pane1Wrap");
+          focusPane1Surface();
+          return;
+        }
+        if(pane === "2"){
+          const order = ["workspace", "web", "terminal", "graph", "plans", "processes", "scripts"];
+          const idx = order.indexOf(pane2Mode);
+          const next = order[idx < 0 ? 0 : (idx + 1) % order.length];
+          setPane2Tab(next);
+          markPaneFocused("pane2Wrap");
+          focusPane2Surface();
+          return;
+        }
+        focusNumberedPane(pane);
+      }
+      function handlePaneShortcut(pane){
+        if(selectedPaneNumber() !== pane){
+          focusNumberedPane(pane);
+          return;
+        }
+        cyclePaneTabs(pane);
+      }
+      function focusNumberedPane(pane){
+        if(pane === "1"){
+          markPaneFocused("pane1Wrap");
+          paneCycleTarget = { kind: "grid", id: pane1Mode === "live" ? "6" : "1" };
+          focusPane1Surface();
+          return;
+        }
+        if(pane === "2"){
+          markPaneFocused("pane2Wrap");
+          paneCycleTarget = { kind: "shell", id: pane2ActiveId || "2" };
+          focusPane2Surface();
+          return;
+        }
+        if(pane === "3" || pane === "4" || pane === "5"){
+          if(pane1Expanded){ setPane1Expanded(false); }
+          markPaneFocused("pane" + pane + "Wrap");
+          paneCycleTarget = { kind: "grid", id: pane };
+          focusGridTerminal(pane);
+        }
+      }
+      function togglePane1Fullscreen(){
+        setPane1Expanded(!pane1Expanded);
+      }
+      function reconnectGridPane(paneId){
+        const current = paneState.get(paneId);
+        if(current && current.ws){ current.ws.close(); }
+        openPane(paneId);
+        requestAnimationFrame(function(){
+          const next = paneState.get(paneId);
+          if(next && next.term){ next.term.focus(); }
+        });
+      }
+      function reconnectPane2Leaf(leafId){
+        const key = pane2StateKey(leafId);
+        const current = paneState.get(key);
+        if(current && current.ws){ current.ws.close(); }
+        paneState.delete(key);
+        openPane2Leaf(leafId);
+        requestAnimationFrame(function(){
+          resizeAll();
+          focusPane2Leaf(leafId);
+        });
+      }
+      function reconnectFocusedPane(){
+        const active = document.activeElement;
+        if(active && active.closest){
+          const leaf = active.closest("#pane2termRoot .termLeaf");
+          if(leaf && leaf.id.indexOf("pane2leaf-") === 0){
+            const leafId = leaf.id.slice("pane2leaf-".length);
+            if(leafId){
+              paneCycleTarget = { kind: "shell", id: leafId };
+              reconnectPane2Leaf(leafId);
+              return;
+            }
+          }
+        }
+        if(active){
+          const pane6 = document.getElementById("pane6");
+          if(pane6 && pane6.contains(active)){
+            reconnectGridPane("6");
+            return;
+          }
+          const pane1 = document.getElementById("pane1");
+          const pane1Wrap = document.getElementById("pane1Wrap");
+          if((pane1 && pane1.contains(active)) || (pane1Wrap && pane1Wrap.contains(active))){
+            reconnectGridPane("1");
+            return;
+          }
+          const gridIds = ["3", "4", "5"];
+          for(let i = 0; i < gridIds.length; i++){
+            const id = gridIds[i];
+            const host = document.getElementById("pane" + id);
+            if(host && host.contains(active)){
+              reconnectGridPane(id);
+              return;
+            }
+          }
+        }
+        if(!paneCycleTarget || !paneCycleTarget.id){ return; }
+        if(paneCycleTarget.kind === "shell"){
+          reconnectPane2Leaf(paneCycleTarget.id);
+          return;
+        }
+        if(paneCycleTarget.kind === "grid"){
+          reconnectGridPane(paneCycleTarget.id);
+        }
+      }
+      window.addEventListener("message", function(event){
+        if(event.origin !== window.location.origin){ return; }
+        const data = event.data;
+        if(!data || data.type !== "winnow-focus-pane"){ return; }
+        handlePaneShortcut(String(data.pane || ""));
+      });
       window.addEventListener("resize", resizeAll);
+      document.addEventListener("pointerdown", function(event){
+        paneCycleArmed = false;
+        const target = event.target;
+        if(!target || !target.closest){ return; }
+        const pane = target.closest(".pane");
+        if(!pane){ return; }
+        document.querySelectorAll(".pane").forEach(function(el){ el.classList.remove("isKeyFocused"); });
+        pane.classList.add("isKeyFocused");
+        const leaf = target.closest("#pane2termRoot .termLeaf");
+        if(!leaf){ return; }
+        pane2ActiveId = leaf.id.replace("pane2leaf-", "");
+        document.querySelectorAll("#pane2termRoot .termLeaf").forEach(function(el){
+          el.classList.toggle("isActive", el === leaf);
+        });
+      }, true);
       document.addEventListener("keydown",(event)=>{
+        if(event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey){
+          const key = event.key;
+          const paneNumber = shortcutPaneNumber(event);
+          if(paneNumber){
+            event.preventDefault();
+            event.stopPropagation();
+            handlePaneShortcut(paneNumber);
+            return;
+          }
+          paneCycleArmed = false;
+          if(key === "e" || key === "E"){
+            event.preventDefault();
+            event.stopPropagation();
+            togglePane1Fullscreen();
+            return;
+          }
+          if(key === "s" || key === "S"){
+            event.preventDefault();
+            event.stopPropagation();
+            reconnectFocusedPane();
+            return;
+          }
+          if(key === "[" || key === "]" || event.code === "BracketLeft" || event.code === "BracketRight"){
+            const wrap = document.getElementById("pane2TerminalWrap");
+            const activeEl = document.activeElement;
+            if(pane2Mode === "terminal" && wrap && !wrap.classList.contains("isHidden") && activeEl && wrap.contains(activeEl)){
+              event.preventDefault();
+              event.stopPropagation();
+              const forward = key === "]" || event.code === "BracketRight";
+              focusPane2ShellBy(forward ? 1 : -1);
+              return;
+            }
+          }
+        } else if(!event.metaKey){
+          paneCycleArmed = false;
+        }
+        if(pane2Mode === "terminal" && event.metaKey && !event.ctrlKey && !event.altKey){
+          const wrap = document.getElementById("pane2TerminalWrap");
+          const active = document.activeElement;
+          if(wrap && !wrap.classList.contains("isHidden") && active && wrap.contains(active)){
+            const key = event.key;
+            if(key === "d" || key === "D"){
+              event.preventDefault();
+              event.stopPropagation();
+              splitPane2(event.shiftKey ? "col" : "row");
+              return;
+            }
+          }
+        }
         if(event.key === "Escape"){
           const modal = document.getElementById("graphFocusModal");
           if(modal && !modal.classList.contains("isHidden")){
@@ -5767,7 +6227,7 @@ ${clientApiJavaScript()}
         if(event.key === "Escape" && pane1Expanded){
           setPane1Expanded(false);
         }
-      });
+      }, true);
       initGraphCanvasInteractions();
       panes.forEach((paneId)=>openPane(paneId));
       setPane1Tab("browser");
@@ -5780,15 +6240,11 @@ ${clientApiJavaScript()}
         btn.addEventListener("click",()=>{
           const paneId = btn.getAttribute("data-pane");
           if(!paneId){ return; }
-          const current = paneState.get(paneId);
-          if(current && current.ws){ current.ws.close(); }
           if(paneId === PANE2_ID){
-            paneState.delete(PANE2_ID);
-            openPane2Terminal();
-            requestAnimationFrame(resizeAll);
-          } else {
-            openPane(paneId);
+            reconnectPane2Leaf(pane2ActiveId || "2");
+            return;
           }
+          reconnectGridPane(paneId);
         });
       });
       setTimeout(resizeAll, 120);

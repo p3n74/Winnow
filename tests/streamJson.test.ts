@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { assistantTextFromStreamEvent, shouldAppendAssistantStreamEvent } from "../src/cursor/streamJson.js";
+import {
+  assistantTextFromStreamEvent,
+  shouldAppendAssistantStreamEvent,
+  takeCompleteStdoutLines,
+  trailingJsonLine,
+  type StdoutLineState,
+} from "../src/cursor/streamJson.js";
 
 const delta = {
   type: "assistant",
@@ -46,5 +52,39 @@ describe("assistantTextFromStreamEvent", () => {
         message: { content: [{ text: "Follow " }, { text: "the story." }] },
       }),
     ).toBe("Follow the story.");
+  });
+});
+
+describe("takeCompleteStdoutLines", () => {
+  it("drops an oversized line and ignores bytes until the next newline", () => {
+    const state: StdoutLineState = { buffer: "", dropUntilNewline: false };
+    const first = takeCompleteStdoutLines(state, "ok\n" + "x".repeat(20), 10);
+    expect(first.dropped).toBe(true);
+    expect(first.lines).toEqual(["ok"]);
+    expect(state.buffer).toBe("");
+    expect(state.dropUntilNewline).toBe(true);
+
+    const mid = takeCompleteStdoutLines(state, "still-broken", 10);
+    expect(mid.lines).toEqual([]);
+    expect(state.dropUntilNewline).toBe(true);
+
+    const after = takeCompleteStdoutLines(state, "tail\n{\"type\":\"result\"}\n", 100);
+    expect(after.lines).toEqual(['{"type":"result"}']);
+    expect(state.dropUntilNewline).toBe(false);
+  });
+
+  it("keeps a short trailing fragment for the next chunk", () => {
+    const state: StdoutLineState = { buffer: "", dropUntilNewline: false };
+    const taken = takeCompleteStdoutLines(state, "{\"a\":1}\n{\"b\":", 100);
+    expect(taken.lines).toEqual(['{"a":1}']);
+    expect(state.buffer).toBe('{"b":');
+  });
+});
+
+describe("trailingJsonLine", () => {
+  it("returns one complete JSON line and rejects fragments", () => {
+    expect(trailingJsonLine('  {"type":"result"}  ')).toBe('{"type":"result"}');
+    expect(trailingJsonLine('{"type":')).toBeNull();
+    expect(trailingJsonLine("")).toBeNull();
   });
 });

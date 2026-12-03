@@ -2199,7 +2199,6 @@ ${agentQuestionJavaScript()}
       async function cancelAgentRun() {
         if (agentStartInFlight && agentStartAbort) {
           agentStartAbort.abort();
-          return;
         }
         if (!selectedIsRunning() || !activeSessionId) {
           return;
@@ -2365,7 +2364,7 @@ ${agentQuestionJavaScript()}
         const continueMode = document.getElementById("continueMode").checked;
         const select = document.getElementById("agentSessionSelect");
         const pickedSession = (select?.value || selectedResumeSessionId || "").trim();
-        const continueThis = !draftThread && (continueMode || Boolean(lastCursorSessionId || (isCursorChatId(pickedSession))));
+        const continueThis = !draftThread && continueMode;
         const localSessionId = continueThis ? pickedSession || selectedResumeSessionId || activeSessionId || "" : "";
         const baseArgs = (document.getElementById("agentArgs").value || "").trim();
         const cleanedArgs = baseArgs.replace(/(?:^|\\s)--resume\\s+\\S+/g, "").trim();
@@ -3217,7 +3216,13 @@ ${agentQuestionJavaScript()}
         } catch (_e) {}
       }
       async function startResolverAgent() {
-        const prompt = lastResolverPrompt || "";
+        let prompt = lastResolverPrompt || "";
+        try {
+          const data = await apiJson("/api/agent/overlaps?resolver=1");
+          if (data && data.resolverPrompt) {
+            prompt = data.resolverPrompt;
+          }
+        } catch (_e) {}
         if (!prompt.trim()) {
           appendChat("system", "No overlap prompt yet. Wait for both agents to touch the same files.");
           return;
@@ -3464,10 +3469,20 @@ ${agentQuestionJavaScript()}
       bootstrapCursorAndModels();
       document.getElementById("btnCloseSubagentTrace")?.addEventListener("click", () => closeSubagentTrace());
       document.addEventListener("keydown", (evt) => {
+        if (EMBED_MODE && window.parent !== window && evt.metaKey && !evt.ctrlKey && !evt.altKey && !evt.shiftKey) {
+          const code = evt.code || "";
+          const digit = code.indexOf("Digit") === 0 ? code.slice(5) : code.indexOf("Numpad") === 0 ? code.slice(6) : (evt.key >= "1" && evt.key <= "5" ? evt.key : "");
+          if (digit >= "1" && digit <= "5") {
+            evt.preventDefault();
+            evt.stopPropagation();
+            window.parent.postMessage({ type: "winnow-focus-pane", pane: digit }, window.location.origin);
+            return;
+          }
+        }
         if (evt.key === "Escape" && subagentTraceSessionId) {
           closeSubagentTrace();
         }
-      });
+      }, true);
       document.getElementById("btnCursorLogin")?.addEventListener("click", () => { void startCursorLoginFlow(); });
       document.getElementById("btnStartResolver")?.addEventListener("click", () => { void startResolverAgent(); });
       updateExecutionModeUi();

@@ -80,7 +80,11 @@ import {
   listCursorSessionsForWorkspaceRoot,
   SessionSummary,
   isCursorChatSessionId,
+  isSafeSessionId,
+  isTranscriptDirAllowed,
+  clampTranscriptListLimit,
   resolveCursorResumeId,
+  sessionRecordFilePath,
 } from "../cursor/sessionUtils.js";
 import {
   cursorModelLabelsMatch,
@@ -116,7 +120,13 @@ import {
   withBuiltinSubagents,
   type LiveSubagentRow,
 } from "../cursor/subagents.js";
-import { assistantTextFromStreamEvent, shouldAppendAssistantStreamEvent } from "../cursor/streamJson.js";
+import {
+  assistantTextFromStreamEvent,
+  shouldAppendAssistantStreamEvent,
+  takeCompleteStdoutLines,
+  trailingJsonLine,
+  type StdoutLineState,
+} from "../cursor/streamJson.js";
 import { parseStreamAskQuestion } from "../cursor/askQuestion.js";
 
 import {
@@ -785,7 +795,10 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     return undefined;
   }
 
-  function runGitCommand(args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  function runGitCommand(
+    args: string[],
+    maxStdoutChars?: number,
+  ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
     return new Promise((resolvePromise) => {
       const child = spawn("git", args, {
         stdio: ["ignore", "pipe", "pipe"],
@@ -794,8 +807,19 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       });
       let stdout = "";
       let stderr = "";
+      let truncated = false;
       child.stdout?.on("data", (buf: Buffer) => {
+        if (maxStdoutChars !== undefined && stdout.length >= maxStdoutChars) {
+          truncated = true;
+          child.kill("SIGTERM");
+          return;
+        }
         stdout += buf.toString("utf8");
+        if (maxStdoutChars !== undefined && stdout.length > maxStdoutChars) {
+          stdout = stdout.slice(0, maxStdoutChars);
+          truncated = true;
+          child.kill("SIGTERM");
+        }
       });
       child.stderr?.on("data", (buf: Buffer) => {
         stderr += buf.toString("utf8");
@@ -804,14 +828,14 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
         resolvePromise({ ok: false, stdout: "", stderr: error.message });
       });
       child.on("close", (code: number | null) => {
-        resolvePromise({ ok: code === 0, stdout, stderr });
+        resolvePromise({ ok: truncated || code === 0, stdout, stderr });
       });
     });
   }
 
   async function getWorkspaceChanges() {
     const status = await runGitCommand(["status", "--short"]);
-    const diff = await runGitCommand(["diff"]);
+    const diff = await runGitCommand(["diff", "-U1"], 12_000);
     const files = status.stdout
       .split("\n")
       .map((line) => line.trim())
@@ -883,7 +907,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
   }
 
   function localSessionRecordPath(id: string, projectRoot = sessionFilesRoot()): string {
-    return join(localSessionDir(projectRoot), `${id}.json`);
+    return sessionRecordFilePath(localSessionDir(projectRoot), id);
   }
 
   async function readLocalSessionIndex(): Promise<LocalSessionIndexEntry[]> {
@@ -987,8 +1011,9 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
 
   async function writeLocalSessionRecord(record: LocalSessionRecord): Promise<void> {
     const dir = localSessionDir(sessionFilesRoot(record.projectRoot));
+    const target = sessionRecordFilePath(dir, record.id);
     await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, `${record.id}.json`), `${JSON.stringify(record)}\n`, "utf8");
+    await writeFile(target, `${JSON.stringify(record)}\n`, "utf8");
   }
 
   async function repairLocalSessionIndexIfStale(): Promise<void> {
@@ -1053,6 +1078,43 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
   const streamClients = new Map<string, Set<SessionStreamClient>>();
   /** Live cursor-agent child processes keyed by session id (for cancel / stop). */
   const agentRunChildProcesses = new Map<string, ChildProcess>();
+  const externalRunAborts = new Map<string, AbortController>();
+  const agentStopTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  const signalAgentChild = (child: ChildProcess, signal: NodeJS.Signals): void => {
+    const pid = child.pid;
+    if (!pid) {
+      throw new Error("missing process pid");
+    }
+    if (platform() === "win32") {
+      process.kill(pid, signal);
+      return;
+    }
+    try {
+      process.kill(-pid, signal);
+    } catch {
+      process.kill(pid, signal);
+    }
+  };
+
+  const scheduleAgentKill = (sessionId: string, child: ChildProcess): void => {
+    const existing = agentStopTimers.get(sessionId);
+    if (existing) {
+      clearTimeout(existing);
+    }
+    const timer = setTimeout(() => {
+      agentStopTimers.delete(sessionId);
+      if (!agentRunChildProcesses.has(sessionId)) {
+        return;
+      }
+      try {
+        signalAgentChild(child, "SIGKILL");
+      } catch {
+        // process already exited
+      }
+    }, 4000);
+    agentStopTimers.set(sessionId, timer);
+  };
   /** Write-ish tool paths touched by each in-memory session (collision detection). */
   const sessionWrittenPaths = new Map<string, Set<string>>();
 
@@ -1061,7 +1123,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     return (user?.content || session.output || "").replace(/\s+/g, " ").slice(0, 160);
   };
 
-  const runningOverlapPayload = async (): Promise<{
+  const runningOverlapPayload = async (includeResolverDiff = false): Promise<{
     overlaps: ReturnType<typeof findPathOverlaps>;
     sessions: Array<{ id: string; preview: string; writtenPaths: string[] }>;
     gitStatus: string;
@@ -1076,9 +1138,13 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       return { id: session.id, preview: firstUserPreview(session), writtenPaths };
     });
     const overlaps = findPathOverlaps(bySession);
-    const workspace = await getWorkspaceChanges();
-    const gitStatus = workspace.status || "";
-    const gitDiffExcerpt = (workspace.diff || "").slice(0, 12000);
+    let gitStatus = "";
+    let gitDiffExcerpt = "";
+    if (includeResolverDiff && overlaps.length > 0) {
+      const workspace = await getWorkspaceChanges();
+      gitStatus = workspace.status || "";
+      gitDiffExcerpt = workspace.diff || "";
+    }
     return {
       overlaps,
       sessions: summaries,
@@ -1101,7 +1167,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     ...DEFAULT_PANE_COMMANDS,
     ...(options.paneCommands ?? {}),
   };
-  const mainPaneSessions = new Map<PaneId, { ws: WebSocket; ptyProcess: pty.IPty }>();
+  const mainPaneSessions = new Map<string, { ws: WebSocket; ptyProcess: pty.IPty }>();
   const mainPaneWs = new WebSocketServer({ noServer: true });
   const chromePreviewWs = new WebSocketServer({ noServer: true });
   let hostChrome: HostChromePreview | null = null;
@@ -1242,18 +1308,32 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     process.stdout.write(`[winnow-ui][main-pane] ${message}\n`);
   };
 
-  const closeMainPane = (paneId: PaneId): void => {
-    const existing = mainPaneSessions.get(paneId);
+  const closeMainPane = (sessionKey: string): void => {
+    const existing = mainPaneSessions.get(sessionKey);
     if (!existing) {
       return;
     }
-    logMainPane(`closing pane=${paneId}`);
+    logMainPane(`closing pane=${sessionKey}`);
     try {
       existing.ptyProcess.kill();
     } catch {
       // ignore
     }
-    mainPaneSessions.delete(paneId);
+    mainPaneSessions.delete(sessionKey);
+  };
+
+  /** Base panes use `/ws/main/1`…`6`. Pane 2 shell splits use `/ws/main/2s/<id>`. */
+  const parseMainPaneSession = (pathname: string): { key: string; spawnAs: PaneId } | null => {
+    const base = pathname.match(/^\/ws\/main\/([1-6])$/);
+    if (base) {
+      const id = base[1] as PaneId;
+      return { key: id, spawnAs: id };
+    }
+    const split = pathname.match(/^\/ws\/main\/2s\/([A-Za-z0-9_-]{1,40})$/);
+    if (split) {
+      return { key: `2s:${split[1]}`, spawnAs: "2" };
+    }
+    return null;
   };
 
   const listShellCandidates = (): string[] => {
@@ -1368,27 +1448,28 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       return;
     }
     const url = new URL(req.url ?? "/", `http://127.0.0.1:${options.port}`);
-    const paneId = url.pathname.split("/").pop() as PaneId;
-    if (!paneId || !["1", "2", "3", "4", "5", "6"].includes(paneId)) {
+    const session = parseMainPaneSession(url.pathname);
+    if (!session) {
       logMainPane(`reject invalid pane id path=${url.pathname}`);
       ws.close(1008, "invalid pane id");
       return;
     }
+    const { key: sessionKey, spawnAs } = session;
 
-    closeMainPane(paneId);
+    closeMainPane(sessionKey);
     let ptyProcess: pty.IPty;
     try {
-      ptyProcess = spawnMainPane(paneId);
-      logMainPane(`spawned pane=${paneId} cwd=${uiWorkspace.dir}`);
+      ptyProcess = spawnMainPane(spawnAs);
+      logMainPane(`spawned pane=${sessionKey} cwd=${uiWorkspace.dir}`);
     } catch (error) {
-      logMainPane(`spawn failed pane=${paneId} error=${(error as Error).message}`);
+      logMainPane(`spawn failed pane=${sessionKey} error=${(error as Error).message}`);
       if (ws.readyState === WebSocket.OPEN) {
-        ws.send(`\r\n[failed to start pane ${paneId}: ${(error as Error).message}]\r\n`);
+        ws.send(`\r\n[failed to start pane ${sessionKey}: ${(error as Error).message}]\r\n`);
       }
       ws.close(1011, "pty spawn failed");
       return;
     }
-    mainPaneSessions.set(paneId, { ws, ptyProcess });
+    mainPaneSessions.set(sessionKey, { ws, ptyProcess });
 
     ptyProcess.onData((data) => {
       if (ws.readyState === WebSocket.OPEN) {
@@ -1396,11 +1477,11 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       }
     });
     ptyProcess.onExit(({ exitCode }) => {
-      logMainPane(`pane exit pane=${paneId} code=${exitCode}`);
+      logMainPane(`pane exit pane=${sessionKey} code=${exitCode}`);
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(`\r\n[process exited: ${exitCode}]\r\n`);
       }
-      closeMainPane(paneId);
+      closeMainPane(sessionKey);
     });
 
     ws.on("message", (payload: Buffer) => {
@@ -1411,7 +1492,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
           cols?: number;
           rows?: number;
         };
-        const live = mainPaneSessions.get(paneId);
+        const live = mainPaneSessions.get(sessionKey);
         if (!live) {
           return;
         }
@@ -1425,8 +1506,8 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       }
     });
     ws.on("close", () => {
-      logMainPane(`ws closed pane=${paneId}`);
-      closeMainPane(paneId);
+      logMainPane(`ws closed pane=${sessionKey}`);
+      closeMainPane(sessionKey);
     });
   });
 
@@ -1593,7 +1674,11 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     const nativeConfig = forceCursorNativeConfig(config);
     const executionMode = payload.executionMode === "external" ? "external" : "cursor";
     const cursorExe = (nativeConfig.cursorCommand || "").trim() || "cursor-agent";
-    const id = (payload.sessionId || "").trim() || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const requestedRaw = (payload.sessionId || "").trim();
+    if (requestedRaw && !isSafeSessionId(requestedRaw)) {
+      throw new Error("invalid session id");
+    }
+    const id = requestedRaw || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const rawArgs = parseArgs(payload.args ?? "");
     const { stripped: baseArgsNoResume, removed: removedResumeIds } = stripResumeArgs(rawArgs);
     const baseArgs = baseArgsNoResume;
@@ -1711,11 +1796,14 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     let selectedModelError: string | undefined;
     let initModelVerified = false;
     // Preload the id→label map so we can validate `system.init` synchronously below.
-    const cursorModelLabels =
-      executionMode === "cursor" && !isGenericCursorModel(modelPreference)
-        ? await loadCursorModelLabels()
-        : undefined;
-    const expectedCursorLabel = cursorModelLabels?.get(modelPreference.trim().toLowerCase());
+    let expectedCursorLabel: string | undefined;
+    if (executionMode === "cursor" && !isGenericCursorModel(modelPreference)) {
+      void loadCursorModelLabels()
+        .then((labels) => {
+          expectedCursorLabel = labels.get(modelPreference.trim().toLowerCase());
+        })
+        .catch(() => undefined);
+    }
     const planPreamble =
       planContext && planContext.ok
         ? `## Active plan context\n\nPlan: ${planContext.title}\nPlan ID: ${planContext.id}\n\n${planContext.markdown.slice(0, 12000)}`
@@ -1885,7 +1973,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
         session.endedAt = new Date().toISOString();
         session.errorOutput += `${errorMessage}\n`;
         pushEvent("stderr", `${errorMessage}\n`);
-        pushEvent("status", "❌ External run failed.");
+        pushEvent("status", errorMessage === "Stopped." ? "Stopped." : "❌ External run failed.");
         void persistRecord(true);
         finalizeRun(id, "error", 1, session.endedAt);
         void upsertLocalSessionIndex({
@@ -1899,7 +1987,18 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
         }, spawnCwd);
         pushDone();
       };
+      const runAbort = new AbortController();
+      if (signal?.aborted) {
+        runAbort.abort();
+      } else if (signal) {
+        signal.addEventListener("abort", () => runAbort.abort(), { once: true });
+      }
+      externalRunAborts.set(id, runAbort);
+      void (async () => {
       try {
+        if (runAbort.signal.aborted) {
+          throw new Error("Stopped.");
+        }
         const model = (payload.modelPreference || "").trim();
         if (!model) {
           throw new Error("External mode requires a selected external model.");
@@ -1968,6 +2067,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
           messages,
           deepseekBaseUrl: config.deepseekBaseUrl,
           universalBaseUrl,
+          signal: runAbort.signal,
         });
         session.output += output;
         capSessionBuffers(session);
@@ -1989,8 +2089,13 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
         }, spawnCwd);
         pushDone();
       } catch (error) {
-        completeError(error instanceof Error ? error.message : String(error));
+        completeError(
+          runAbort.signal.aborted ? "Stopped." : error instanceof Error ? error.message : String(error),
+        );
+      } finally {
+        externalRunAborts.delete(id);
       }
+      })();
       return session;
     }
 
@@ -2000,27 +2105,22 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
         ? `Spawn (local cursor-agent, SSH files ${sshDestination(uiWorkspace.ssh)}:${uiWorkspace.ssh.remotePath}): ${cursorExe} ${args.join(" ")} | modelPreference=${modelPreference || "(empty)"}`
         : `Spawn: ${cursorExe} ${args.join(" ")} | modelPreference=${modelPreference || "(empty)"}`,
     );
+    let finishAgentRun: (code: number | null, spawnError?: string) => void = () => undefined;
     const child = spawn(cursorExe, args, {
       stdio: ["pipe", "pipe", "pipe"],
       cwd: spawnCwd,
       env: process.env,
+      detached: true,
     });
     agentRunChildProcesses.set(id, child);
 
     child.on("error", (error) => {
-      stopSubagentPoll();
-      agentRunChildProcesses.delete(id);
-      session.status = "error";
-      session.error = error.message;
-      session.endedAt = new Date().toISOString();
-      pushEvent("status", `spawn error: ${error.message}`);
-      void persistRecord(true);
-      finalizeRun(id, "error", 1, session.endedAt);
+      finishAgentRun(1, error.message);
     });
 
     const seenQuestionKeys = new Set<string>();
     const launchedSubagentTitles: string[] = [];
-    let stdoutBuffer = "";
+    const stdoutState: StdoutLineState = { buffer: "", dropUntilNewline: false };
     let subagentPoll: ReturnType<typeof setInterval> | undefined;
 
     const transcriptBacked = () =>
@@ -2071,17 +2171,19 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       }
     };
     child.stdout?.on("data", (buf: Buffer) => {
-      stdoutBuffer += buf.toString("utf8");
-      if (stdoutBuffer.length > MAX_STDOUT_LINE_BUFFER) {
-        const dropped = stdoutBuffer.length - MAX_STDOUT_LINE_BUFFER;
-        stdoutBuffer = stdoutBuffer.slice(-MAX_STDOUT_LINE_BUFFER);
-        pushEvent("status", `stdout line buffer exceeded; dropped ${dropped} chars without a newline.`);
+      const taken = takeCompleteStdoutLines(stdoutState, buf.toString("utf8"), MAX_STDOUT_LINE_BUFFER);
+      if (taken.dropped) {
+        pushEvent("status", "stdout line buffer exceeded; discarded the incomplete line.");
       }
-      const lines = stdoutBuffer.split("\n");
-      stdoutBuffer = lines.pop() || "";
 
-      for (const line of lines) {
-        if (!line.trim()) continue;
+      for (const line of taken.lines) {
+        consumeStdoutLine(line);
+      }
+      void persistRecord();
+    });
+
+    function consumeStdoutLine(line: string): void {
+        if (!line.trim()) return;
         try {
           const data = JSON.parse(line);
           const asked = parseStreamAskQuestion(data);
@@ -2131,9 +2233,14 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
                 pushEvent("stderr", `${selectedModelError}\n`);
                 pushEvent("status", `❌ ${selectedModelError}`);
                 if (!child.killed) {
-                  child.kill("SIGTERM");
+                  try {
+                    signalAgentChild(child, "SIGTERM");
+                    scheduleAgentKill(id, child);
+                  } catch {
+                    // process already exited
+                  }
                 }
-                continue;
+                return;
               }
             }
           } else if (data.type === "assistant" && data.message?.content) {
@@ -2202,9 +2309,14 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
                 pushEvent("stderr", `${selectedModelError}\n`);
                 pushEvent("status", `❌ ${selectedModelError}`);
                 if (!child.killed) {
-                  child.kill("SIGTERM");
+                  try {
+                    signalAgentChild(child, "SIGTERM");
+                    scheduleAgentKill(id, child);
+                  } catch {
+                    // process already exited
+                  }
                 }
-                continue;
+                return;
               }
               if (data.usage) {
                 recordRunUsage(id, {
@@ -2224,13 +2336,11 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
             }
           }
         } catch {
-          session.output += `${line}\n`;
+          session.errorOutput += `${line}\n`;
           capSessionBuffers(session);
-          pushEvent("assistant", `${line}\n`);
+          pushEvent("stderr", `${line}\n`);
         }
-      }
-      void persistRecord();
-    });
+    }
     child.stderr?.on("data", (buf: Buffer) => {
       const chunk = buf.toString("utf8");
       session.errorOutput += chunk;
@@ -2246,21 +2356,42 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       void syncSubagentTraces(false);
     }, 1500);
 
-    child.on("close", (code: number | null) => {
+    finishAgentRun = (code: number | null, spawnError?: string) => {
       stopSubagentPoll();
       agentRunChildProcesses.delete(id);
+      const timer = agentStopTimers.get(id);
+      if (timer) {
+        clearTimeout(timer);
+        agentStopTimers.delete(id);
+      }
+      finishAgentRun = () => undefined;
       void (async () => {
-        await syncSubagentTraces(true);
-        session.exitCode = selectedModelError ? 1 : code ?? 1;
-        session.status = selectedModelError ? "error" : session.exitCode === 0 ? "done" : "error";
-        session.endedAt = new Date().toISOString();
-        const msg =
-          selectedModelError
-            ? `❌ ${selectedModelError}`
-            : session.exitCode === 0
-            ? "✨ Session closed successfully."
-            : `❌ Session ended with error (exit code: ${session.exitCode})`;
-        pushEvent("status", msg);
+        if (!spawnError) {
+          const trailing = trailingJsonLine(stdoutState.buffer);
+          stdoutState.buffer = "";
+          if (trailing) {
+            consumeStdoutLine(trailing);
+          }
+          await syncSubagentTraces(true);
+        }
+        if (spawnError) {
+          session.exitCode = 1;
+          session.status = "error";
+          session.error = spawnError;
+          session.endedAt = new Date().toISOString();
+          pushEvent("status", `spawn error: ${spawnError}`);
+        } else {
+          session.exitCode = selectedModelError ? 1 : code ?? 1;
+          session.status = selectedModelError ? "error" : session.exitCode === 0 ? "done" : "error";
+          session.endedAt = new Date().toISOString();
+          const msg =
+            selectedModelError
+              ? `❌ ${selectedModelError}`
+              : session.exitCode === 0
+              ? "✨ Session closed successfully."
+              : `❌ Session ended with error (exit code: ${session.exitCode})`;
+          pushEvent("status", msg);
+        }
         void persistRecord(true);
         finalizeRun(id, session.status, session.exitCode ?? null, session.endedAt);
         void upsertLocalSessionIndex({
@@ -2282,6 +2413,10 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
         sessionWrittenPaths.delete(id);
         evictIdleSessions(sessions);
       })();
+    };
+
+    child.on("close", (code: number | null) => {
+      finishAgentRun(code, undefined);
     });
 
     return session;
@@ -2401,7 +2536,6 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       const session = await startAgentSession({
         prompt,
         graphSeed: false,
-        sessionId: run.agentSessionId || undefined,
       });
       scriptStore.updateRun(runId, { agentSessionId: session.id });
       const poll = setInterval(() => {
@@ -3151,6 +3285,16 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       return;
     }
 
+    if (url.pathname === "/api/graph/technical-seed" && req.method === "GET") {
+      try {
+        const seed = graphService.technicalSeed(uiWorkspace.dir);
+        sendJson(res, 200, { ok: true, ...seed });
+      } catch (error) {
+        sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
+      }
+      return;
+    }
+
     if (url.pathname === "/api/graph/summary" && req.method === "GET") {
       try {
         const summary = graphService.summary(uiWorkspace.dir);
@@ -3779,7 +3923,17 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       try {
         const limit = Number(url.searchParams.get("limit") ?? "20");
         const explicitDir = url.searchParams.get("dir") ?? undefined;
-        const max = Number.isFinite(limit) ? limit : 20;
+        const max = clampTranscriptListLimit(Number.isFinite(limit) ? limit : 20);
+        if (explicitDir) {
+          const allowedDirs = [agentTranscriptDirForWorkspaceRoot(uiWorkspace.dir)];
+          if (uiWorkspace.kind === "ssh" && uiWorkspace.mountPath) {
+            allowedDirs.push(agentTranscriptDirForWorkspaceRoot(uiWorkspace.mountPath));
+          }
+          if (!isTranscriptDirAllowed(explicitDir, allowedDirs)) {
+            sendJson(res, 400, { ok: false, error: "transcript dir is outside this workspace" });
+            return;
+          }
+        }
         const local = await listLocalSessions(max);
         const envTranscripts = Boolean(process.env.WINNOW_AGENT_TRANSCRIPTS_DIR?.trim());
         let cursor: SessionSummary[];
@@ -4063,13 +4217,22 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
         sendJson(res, 200, { ok: true, stopped: false, message: "session not running" });
         return;
       }
+      const runAbort = externalRunAborts.get(id);
+      if (runAbort) {
+        runAbort.abort();
+      }
       const child = agentRunChildProcesses.get(id);
       if (!child || child.killed) {
+        if (runAbort) {
+          sendJson(res, 200, { ok: true, stopped: true });
+          return;
+        }
         sendJson(res, 200, { ok: true, stopped: false, message: "no active process handle" });
         return;
       }
       try {
-        child.kill("SIGTERM");
+        signalAgentChild(child, "SIGTERM");
+        scheduleAgentKill(id, child);
         sendJson(res, 200, { ok: true, stopped: true });
       } catch (error) {
         sendJson(res, 500, {
@@ -4114,7 +4277,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
 
     if (url.pathname === "/api/agent/overlaps" && req.method === "GET") {
       try {
-        const payload = await runningOverlapPayload();
+        const payload = await runningOverlapPayload(url.searchParams.get("resolver") === "1");
         sendJson(res, 200, { ok: true, ...payload });
       } catch (error) {
         sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
