@@ -30,6 +30,24 @@ import {
 } from "./projectDocsIndex.js";
 import { listProjects, registerProject } from "../config/projects.js";
 import {
+  formatWorkspaceRef,
+  looksLikeSshWorkspace,
+  parseWorkspaceInput,
+  SSH_GATED_FEATURE_ERROR,
+  type SshWorkspaceRef,
+  sshDestination,
+  workspaceCapabilities,
+  workspaceDisplayName,
+} from "../workspace/workspaceRef.js";
+import {
+  buildSshArgv,
+  ensureSshControlDir,
+  probeSshWorkspace,
+} from "../ssh/openSsh.js";
+import { mountSshfs, unmountSshfs } from "../ssh/sshfsMount.js";
+import { remotePathExpr } from "../ssh/remoteQuote.js";
+import { createAskpassSession, isSshAuthFailure, type AskpassSession } from "../ssh/askpass.js";
+import {
   finalizeRun,
   queryFilters,
   queryLastAgentRun,
@@ -62,9 +80,14 @@ import {
   listCursorSessionsForWorkspaceRoot,
   SessionSummary,
   isCursorChatSessionId,
+  isSafeSessionId,
+  isTranscriptDirAllowed,
+  clampTranscriptListLimit,
   resolveCursorResumeId,
+  sessionRecordFilePath,
 } from "../cursor/sessionUtils.js";
 import {
+  cursorModelLabelsMatch,
   parseCursorModelsOutput,
   type CursorModelOption,
 } from "../cursor/modelCatalog.js";
@@ -89,6 +112,7 @@ import {
   normalizeCursorMode,
 } from "../cursor/cursorMode.js";
 import { expandSlashPrompt, listSlashCatalog } from "../cursor/slashCatalog.js";
+import { countCursorSubagentFiles, readCursorSubagentTraces } from "../cursor/subagentTrace.js";
 import {
   extractLiveSubagentEvents,
   listSubagentDefinitionFiles,
@@ -96,7 +120,14 @@ import {
   withBuiltinSubagents,
   type LiveSubagentRow,
 } from "../cursor/subagents.js";
-import { assistantTextFromStreamEvent, shouldAppendAssistantStreamEvent } from "../cursor/streamJson.js";
+import {
+  assistantTextFromStreamEvent,
+  shouldAppendAssistantStreamEvent,
+  takeCompleteStdoutLines,
+  trailingJsonLine,
+  type StdoutLineState,
+} from "../cursor/streamJson.js";
+import { parseStreamAskQuestion } from "../cursor/askQuestion.js";
 
 import {
   DEFAULT_PANE_COMMANDS,
@@ -115,6 +146,7 @@ import {
   type UiOptions,
 } from "./ui/types.js";
 import { sendJson, readJsonBody, sendHandlerError, applySecurityHeaders, applyNoStore } from "./ui/httpUtil.js";
+import { resolveLivefileLaunch } from "./ui/livefileLaunch.js";
 import {
   authorizeAccess,
   buildUiAccessCookie,
@@ -156,6 +188,7 @@ import { buildMainTerminalHtml } from "./ui/mainGridHtml.js";
 import { buildDashboardPageHtml } from "./ui/dashboardHtml.js";
 import { buildAgentGraphContextPreamble } from "../graph/agentGraphSeed.js";
 import { ProjectGraphService } from "../graph/service.js";
+import { listConfiguredMcpServers } from "../cursor/mcpConfig.js";
 import { smokeTestProvider } from "../translator/providerSmoke.js";
 import { ExternalChatMessage, runExternalChatCompletion } from "../translator/externalChat.js";
 import {
@@ -246,7 +279,20 @@ function spawnDesktopShell(loadUrl: string): void {
 export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions): Promise<void> {
   let config = { ...baseConfig };
   const winnowLaunchRoot = resolve(process.cwd());
-  const uiWorkspace = { dir: winnowLaunchRoot };
+  type UiWorkspaceState = {
+    kind: "local" | "ssh";
+    dir: string;
+    ssh?: SshWorkspaceRef;
+    localArtifactRoot: string;
+    /** Local sshfs mount of the remote folder; local cursor-agent uses this as --workspace. */
+    mountPath?: string;
+  };
+  const uiWorkspace: UiWorkspaceState = {
+    kind: "local",
+    dir: winnowLaunchRoot,
+    localArtifactRoot: winnowLaunchRoot,
+  };
+  let sshAskpass: AskpassSession | null = null;
   const graphService = new ProjectGraphService();
   let processManager = new ProcessManager(uiWorkspace.dir);
   let telemetryStore = new SystemTelemetryStore(uiWorkspace.dir);
@@ -278,6 +324,98 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     return resolve(uiWorkspace.dir, expanded);
   }
 
+  function agentWorkspaceDir(): string {
+    if (uiWorkspace.kind === "ssh" && uiWorkspace.mountPath) {
+      return uiWorkspace.mountPath;
+    }
+    return uiWorkspace.dir;
+  }
+
+  function sessionFilesRoot(logicalProjectRoot?: string): string {
+    if (uiWorkspace.kind === "ssh") {
+      return uiWorkspace.localArtifactRoot;
+    }
+    return logicalProjectRoot || uiWorkspace.dir;
+  }
+
+  function workspaceCwdPayload() {
+    const caps = workspaceCapabilities(uiWorkspace.kind);
+    return {
+      cwd:
+        uiWorkspace.kind === "ssh" && uiWorkspace.ssh
+          ? formatWorkspaceRef(uiWorkspace.ssh)
+          : uiWorkspace.dir,
+      kind: uiWorkspace.kind,
+      launchRoot: winnowLaunchRoot,
+      capabilities: caps,
+      transcriptDir:
+        uiWorkspace.kind === "ssh" && uiWorkspace.mountPath
+          ? agentTranscriptDirForWorkspaceRoot(uiWorkspace.mountPath)
+          : cursorTranscriptDirForUi(),
+      ssh: uiWorkspace.ssh
+        ? {
+            host: uiWorkspace.ssh.host,
+            user: uiWorkspace.ssh.user ?? null,
+            port: uiWorkspace.ssh.port ?? null,
+            remotePath: uiWorkspace.ssh.remotePath,
+            mountPath: uiWorkspace.mountPath ?? null,
+            cursorHost: "local",
+          }
+        : null,
+    };
+  }
+
+  function sendIfSshGated(
+    res: import("node:http").ServerResponse,
+    feature: keyof ReturnType<typeof workspaceCapabilities>,
+  ): boolean {
+    if (uiWorkspace.kind !== "ssh") {
+      return false;
+    }
+    const caps = workspaceCapabilities("ssh");
+    if (caps[feature]) {
+      return false;
+    }
+    sendJson(res, 400, { ok: false, error: SSH_GATED_FEATURE_ERROR, capabilities: caps });
+    return true;
+  }
+
+  function sshAuthOpts(): { passwordAuth?: boolean; extraEnv?: Record<string, string> } {
+    if (!sshAskpass) {
+      return {};
+    }
+    return { passwordAuth: true, extraEnv: sshAskpass.env };
+  }
+
+  async function replaceSshAskpass(password: string | undefined): Promise<void> {
+    if (sshAskpass) {
+      await sshAskpass.dispose().catch(() => {});
+      sshAskpass = null;
+    }
+    const secret = password?.trim();
+    if (secret) {
+      sshAskpass = await createAskpassSession(secret, join(homedir(), ".winnow", "ssh"));
+    }
+  }
+
+  async function tearDownWorkspaceServices(previousLogical: string) {
+    const mountToDrop = uiWorkspace.mountPath;
+    try {
+      await processManager.stopAll();
+    } catch (error) {
+      process.stderr.write(
+        `[winnow-ui] stopAll on workspace switch failed: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
+    processManager.close();
+    const sqliteRoot = uiWorkspace.kind === "ssh" ? uiWorkspace.localArtifactRoot : previousLogical;
+    closeProjectSqlite(sqliteRoot);
+    if (mountToDrop) {
+      await unmountSshfs(mountToDrop).catch(() => {});
+      uiWorkspace.mountPath = undefined;
+    }
+  }
+
   async function applyWorkspaceDir(nextAbsolute: string, persist: boolean): Promise<string> {
     const resolved = resolve(nextAbsolute);
     const real = await realpath(resolved).catch(() => resolved);
@@ -286,20 +424,16 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       throw new Error(`Not a directory: ${real}`);
     }
     const previousRoot = uiWorkspace.dir;
-    if (previousRoot !== real) {
-      // Managed shell processes are project-scoped and are stopped. Live cursor-agent
-      // children keep running in the cwd they were spawned with.
-      try {
-        await processManager.stopAll();
-      } catch (error) {
-        process.stderr.write(
-          `[winnow-ui] stopAll on workspace switch failed: ${error instanceof Error ? error.message : String(error)}\n`,
-        );
-      }
-      processManager.close();
-      closeProjectSqlite(previousRoot);
+    const kindChanged = uiWorkspace.kind !== "local" || previousRoot !== real;
+    if (kindChanged) {
+      await tearDownWorkspaceServices(previousRoot);
     }
+    await replaceSshAskpass(undefined);
+    uiWorkspace.kind = "local";
+    uiWorkspace.ssh = undefined;
+    uiWorkspace.mountPath = undefined;
     uiWorkspace.dir = real;
+    uiWorkspace.localArtifactRoot = real;
     processManager = new ProcessManager(uiWorkspace.dir);
     await processManager.init();
     telemetryStore = new SystemTelemetryStore(uiWorkspace.dir);
@@ -310,6 +444,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     scriptStore = new ScriptStore(uiWorkspace.dir);
     scriptStore.init();
     await ensureCursorWorkspaceLayout(uiWorkspace.dir);
+    await registerProject(real, { kind: "local", name: basename(real) });
     if (persist) {
       config = { ...config, uiWorkspaceDir: real };
       await saveProjectProfile(config);
@@ -317,18 +452,103 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     return real;
   }
 
-  if (config.uiWorkspaceDir?.trim()) {
+  async function applySshWorkspace(ref: SshWorkspaceRef, persist: boolean, password?: string): Promise<string> {
+    await ensureSshControlDir();
+    await replaceSshAskpass(password);
+    const probed = await probeSshWorkspace(ref, sshAuthOpts());
+    if (!probed.ok) {
+      const failed = probed.error;
+      if (!password?.trim() && isSshAuthFailure(failed)) {
+        await replaceSshAskpass(undefined);
+        const err = new Error(failed) as Error & { authRequired?: boolean };
+        err.authRequired = true;
+        throw err;
+      }
+      await replaceSshAskpass(undefined);
+      throw new Error(failed);
+    }
+    const previousRoot = uiWorkspace.dir;
+    const previousKind = uiWorkspace.kind;
+    if (previousKind !== "ssh" || previousRoot !== ref.remotePath || uiWorkspace.ssh?.host !== ref.host) {
+      await tearDownWorkspaceServices(previousRoot);
+    }
+    const mounted = await mountSshfs(ref, { ...sshAuthOpts() });
+    if (!mounted.ok) {
+      await replaceSshAskpass(undefined);
+      throw new Error(mounted.error);
+    }
+    const artifactRoot =
+      previousKind === "local" ? uiWorkspace.dir : uiWorkspace.localArtifactRoot || winnowLaunchRoot;
+    uiWorkspace.kind = "ssh";
+    uiWorkspace.ssh = ref;
+    uiWorkspace.dir = ref.remotePath;
+    uiWorkspace.mountPath = mounted.mountPoint;
+    uiWorkspace.localArtifactRoot = artifactRoot;
+    processManager = new ProcessManager(artifactRoot);
+    await processManager.init();
+    telemetryStore = new SystemTelemetryStore(artifactRoot);
+    await telemetryStore.init();
+    planStore = new PlanStore(artifactRoot);
+    planStore.init();
+    scriptStore = new ScriptStore(artifactRoot);
+    scriptStore.init();
+    const formatted = formatWorkspaceRef(ref);
+    await registerProject(formatted, { kind: "ssh", name: workspaceDisplayName(ref) });
+    if (persist) {
+      config = { ...config, uiWorkspaceDir: formatted };
+      await saveProjectProfile(config);
+    }
+    return formatted;
+  }
+
+  async function applyWorkspaceInput(
+    raw: string,
+    persist: boolean,
+    extras?: { identityFile?: string; password?: string },
+  ): Promise<string> {
+    const ref = parseWorkspaceInput(raw);
+    if (ref.kind === "ssh") {
+      const identity = extras?.identityFile?.trim() || options.sshIdentity?.trim();
+      if (identity && !ref.identityFile) {
+        ref.identityFile = identity;
+      }
+      return applySshWorkspace(ref, persist, extras?.password);
+    }
+    const candidate = resolveUiPath(ref.path);
+    return applyWorkspaceDir(candidate, persist);
+  }
+
+  const bootTarget = options.sshWorkspace?.trim() || config.uiWorkspaceDir?.trim() || "";
+  if (bootTarget) {
     try {
-      await applyWorkspaceDir(expandUserPathSegment(config.uiWorkspaceDir), false);
-    } catch {
+      if (options.sshWorkspace?.trim() || looksLikeSshWorkspace(bootTarget)) {
+        await applyWorkspaceInput(bootTarget, false);
+      } else {
+        await applyWorkspaceDir(expandUserPathSegment(bootTarget), false);
+      }
+    } catch (error) {
+      process.stderr.write(
+        `[winnow-ui] workspace boot failed: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      if (uiWorkspace.mountPath) {
+        await unmountSshfs(uiWorkspace.mountPath).catch(() => {});
+      }
+      uiWorkspace.kind = "local";
+      uiWorkspace.ssh = undefined;
+      uiWorkspace.mountPath = undefined;
       uiWorkspace.dir = winnowLaunchRoot;
+      uiWorkspace.localArtifactRoot = winnowLaunchRoot;
     }
   }
-  await ensureCursorWorkspaceLayout(uiWorkspace.dir);
+  if (uiWorkspace.kind === "local") {
+    await ensureCursorWorkspaceLayout(uiWorkspace.dir);
+  }
   await processManager.init();
   await telemetryStore.init();
   planStore.init();
-  await planStore.backfillFromMarkdownFiles();
+  if (uiWorkspace.kind === "local") {
+    await planStore.backfillFromMarkdownFiles();
+  }
   scriptStore.init();
 
   const cursorTranscriptDirForUi = (): string =>
@@ -338,7 +558,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
 
   async function readRecentLogEntries(logsDir: string, limit = 50): Promise<string[]> {
     try {
-      const filePath = join(uiWorkspace.dir, logsDir, `${new Date().toISOString().slice(0, 10)}.jsonl`);
+      const filePath = join(sessionFilesRoot(), logsDir, `${new Date().toISOString().slice(0, 10)}.jsonl`);
       const content = await readFile(filePath, "utf8");
       const lines = content.trim().split("\n").filter(Boolean);
       return lines.slice(Math.max(0, lines.length - limit));
@@ -415,7 +635,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     return new Promise((resolvePromise) => {
       const child = spawn(cursorExe, args, {
         stdio: ["ignore", "pipe", "pipe"],
-        cwd: uiWorkspace.dir,
+        cwd: sessionFilesRoot(),
         env: process.env,
       });
       let stdout = "";
@@ -484,7 +704,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     cursorLoginOutput = "";
     cursorLoginChild = spawn(cursorExe, ["login"], {
       stdio: ["ignore", "pipe", "pipe"],
-      cwd: uiWorkspace.dir,
+      cwd: sessionFilesRoot(),
       env: process.env,
     });
     const child = cursorLoginChild;
@@ -575,17 +795,31 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     return undefined;
   }
 
-  function runGitCommand(args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  function runGitCommand(
+    args: string[],
+    maxStdoutChars?: number,
+  ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
     return new Promise((resolvePromise) => {
       const child = spawn("git", args, {
         stdio: ["ignore", "pipe", "pipe"],
-        cwd: uiWorkspace.dir,
+        cwd: agentWorkspaceDir(),
         env: process.env,
       });
       let stdout = "";
       let stderr = "";
+      let truncated = false;
       child.stdout?.on("data", (buf: Buffer) => {
+        if (maxStdoutChars !== undefined && stdout.length >= maxStdoutChars) {
+          truncated = true;
+          child.kill("SIGTERM");
+          return;
+        }
         stdout += buf.toString("utf8");
+        if (maxStdoutChars !== undefined && stdout.length > maxStdoutChars) {
+          stdout = stdout.slice(0, maxStdoutChars);
+          truncated = true;
+          child.kill("SIGTERM");
+        }
       });
       child.stderr?.on("data", (buf: Buffer) => {
         stderr += buf.toString("utf8");
@@ -594,14 +828,14 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
         resolvePromise({ ok: false, stdout: "", stderr: error.message });
       });
       child.on("close", (code: number | null) => {
-        resolvePromise({ ok: code === 0, stdout, stderr });
+        resolvePromise({ ok: truncated || code === 0, stdout, stderr });
       });
     });
   }
 
   async function getWorkspaceChanges() {
     const status = await runGitCommand(["status", "--short"]);
-    const diff = await runGitCommand(["diff"]);
+    const diff = await runGitCommand(["diff", "-U1"], 12_000);
     const files = status.stdout
       .split("\n")
       .map((line) => line.trim())
@@ -664,16 +898,16 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     return { path: absolute, content };
   }
 
-  function localSessionDir(projectRoot = uiWorkspace.dir): string {
+  function localSessionDir(projectRoot = sessionFilesRoot()): string {
     return join(projectRoot, ".winnow", "sessions");
   }
 
-  function localSessionIndexPath(projectRoot = uiWorkspace.dir): string {
+  function localSessionIndexPath(projectRoot = sessionFilesRoot()): string {
     return join(localSessionDir(projectRoot), "index.json");
   }
 
-  function localSessionRecordPath(id: string, projectRoot = uiWorkspace.dir): string {
-    return join(localSessionDir(projectRoot), `${id}.json`);
+  function localSessionRecordPath(id: string, projectRoot = sessionFilesRoot()): string {
+    return sessionRecordFilePath(localSessionDir(projectRoot), id);
   }
 
   async function readLocalSessionIndex(): Promise<LocalSessionIndexEntry[]> {
@@ -749,9 +983,9 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
 
   async function upsertLocalSessionIndex(
     entry: LocalSessionIndexEntry,
-    projectRoot = uiWorkspace.dir,
+    projectRoot = sessionFilesRoot(),
   ): Promise<void> {
-    const root = projectRoot || uiWorkspace.dir;
+    const root = sessionFilesRoot(projectRoot);
     const run = async (): Promise<void> => {
       const dir = localSessionDir(root);
       const indexPath = localSessionIndexPath(root);
@@ -776,9 +1010,10 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
   const sessionRecordWriteChains = new Map<string, Promise<void>>();
 
   async function writeLocalSessionRecord(record: LocalSessionRecord): Promise<void> {
-    const dir = localSessionDir(record.projectRoot || uiWorkspace.dir);
+    const dir = localSessionDir(sessionFilesRoot(record.projectRoot));
+    const target = sessionRecordFilePath(dir, record.id);
     await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, `${record.id}.json`), `${JSON.stringify(record)}\n`, "utf8");
+    await writeFile(target, `${JSON.stringify(record)}\n`, "utf8");
   }
 
   async function repairLocalSessionIndexIfStale(): Promise<void> {
@@ -814,9 +1049,9 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
 
   async function readLocalSession(
     id: string,
-    projectRoot = uiWorkspace.dir,
+    projectRoot = sessionFilesRoot(),
   ): Promise<{ id: string; messages: SessionMessage[]; cursorSessionId?: string }> {
-    const content = await readFile(localSessionRecordPath(id, projectRoot), "utf8");
+    const content = await readFile(localSessionRecordPath(id, sessionFilesRoot(projectRoot)), "utf8");
     const record = JSON.parse(content) as LocalSessionRecord;
     if (Array.isArray(record.events) && record.events.length > 0) {
       const messages = record.events.map((event) => ({
@@ -843,6 +1078,43 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
   const streamClients = new Map<string, Set<SessionStreamClient>>();
   /** Live cursor-agent child processes keyed by session id (for cancel / stop). */
   const agentRunChildProcesses = new Map<string, ChildProcess>();
+  const externalRunAborts = new Map<string, AbortController>();
+  const agentStopTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  const signalAgentChild = (child: ChildProcess, signal: NodeJS.Signals): void => {
+    const pid = child.pid;
+    if (!pid) {
+      throw new Error("missing process pid");
+    }
+    if (platform() === "win32") {
+      process.kill(pid, signal);
+      return;
+    }
+    try {
+      process.kill(-pid, signal);
+    } catch {
+      process.kill(pid, signal);
+    }
+  };
+
+  const scheduleAgentKill = (sessionId: string, child: ChildProcess): void => {
+    const existing = agentStopTimers.get(sessionId);
+    if (existing) {
+      clearTimeout(existing);
+    }
+    const timer = setTimeout(() => {
+      agentStopTimers.delete(sessionId);
+      if (!agentRunChildProcesses.has(sessionId)) {
+        return;
+      }
+      try {
+        signalAgentChild(child, "SIGKILL");
+      } catch {
+        // process already exited
+      }
+    }, 4000);
+    agentStopTimers.set(sessionId, timer);
+  };
   /** Write-ish tool paths touched by each in-memory session (collision detection). */
   const sessionWrittenPaths = new Map<string, Set<string>>();
 
@@ -851,7 +1123,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     return (user?.content || session.output || "").replace(/\s+/g, " ").slice(0, 160);
   };
 
-  const runningOverlapPayload = async (): Promise<{
+  const runningOverlapPayload = async (includeResolverDiff = false): Promise<{
     overlaps: ReturnType<typeof findPathOverlaps>;
     sessions: Array<{ id: string; preview: string; writtenPaths: string[] }>;
     gitStatus: string;
@@ -866,9 +1138,13 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       return { id: session.id, preview: firstUserPreview(session), writtenPaths };
     });
     const overlaps = findPathOverlaps(bySession);
-    const workspace = await getWorkspaceChanges();
-    const gitStatus = workspace.status || "";
-    const gitDiffExcerpt = (workspace.diff || "").slice(0, 12000);
+    let gitStatus = "";
+    let gitDiffExcerpt = "";
+    if (includeResolverDiff && overlaps.length > 0) {
+      const workspace = await getWorkspaceChanges();
+      gitStatus = workspace.status || "";
+      gitDiffExcerpt = workspace.diff || "";
+    }
     return {
       overlaps,
       sessions: summaries,
@@ -891,7 +1167,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     ...DEFAULT_PANE_COMMANDS,
     ...(options.paneCommands ?? {}),
   };
-  const mainPaneSessions = new Map<PaneId, { ws: WebSocket; ptyProcess: pty.IPty }>();
+  const mainPaneSessions = new Map<string, { ws: WebSocket; ptyProcess: pty.IPty }>();
   const mainPaneWs = new WebSocketServer({ noServer: true });
   const chromePreviewWs = new WebSocketServer({ noServer: true });
   let hostChrome: HostChromePreview | null = null;
@@ -1032,18 +1308,32 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     process.stdout.write(`[winnow-ui][main-pane] ${message}\n`);
   };
 
-  const closeMainPane = (paneId: PaneId): void => {
-    const existing = mainPaneSessions.get(paneId);
+  const closeMainPane = (sessionKey: string): void => {
+    const existing = mainPaneSessions.get(sessionKey);
     if (!existing) {
       return;
     }
-    logMainPane(`closing pane=${paneId}`);
+    logMainPane(`closing pane=${sessionKey}`);
     try {
       existing.ptyProcess.kill();
     } catch {
       // ignore
     }
-    mainPaneSessions.delete(paneId);
+    mainPaneSessions.delete(sessionKey);
+  };
+
+  /** Base panes use `/ws/main/1`…`6`. Pane 2 shell splits use `/ws/main/2s/<id>`. */
+  const parseMainPaneSession = (pathname: string): { key: string; spawnAs: PaneId } | null => {
+    const base = pathname.match(/^\/ws\/main\/([1-6])$/);
+    if (base) {
+      const id = base[1] as PaneId;
+      return { key: id, spawnAs: id };
+    }
+    const split = pathname.match(/^\/ws\/main\/2s\/([A-Za-z0-9_-]{1,40})$/);
+    if (split) {
+      return { key: `2s:${split[1]}`, spawnAs: "2" };
+    }
+    return null;
   };
 
   const listShellCandidates = (): string[] => {
@@ -1075,9 +1365,49 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     throw new Error("no executable shell found for PTY");
   };
 
+  const spawnLivefilePane = (): pty.IPty => {
+    const cwd = agentWorkspaceDir();
+    const launch = resolveLivefileLaunch();
+    const ptyOptions = {
+      name: "xterm-256color",
+      cols: 120,
+      rows: 36,
+      cwd,
+      env: process.env as Record<string, string>,
+    };
+    if (!launch) {
+      const message =
+        "LiveFile was not found.\r\n" +
+        "Install the livefile command, set WINNOW_LIVEFILE to its path,\r\n" +
+        "or clone LiveFile next to this Winnow checkout.\r\n";
+      return pty.spawn(process.execPath, ["-e", `process.stdout.write(${JSON.stringify(message)})`], ptyOptions);
+    }
+    logMainPane(`livefile file=${launch.file} cwd=${cwd}`);
+    return pty.spawn(launch.file, launch.args, ptyOptions);
+  };
+
   const spawnMainPane = (paneId: PaneId): pty.IPty => {
-    const shell = resolveInteractiveShellForPty();
+    if (paneId === "6") {
+      return spawnLivefilePane();
+    }
     const rawCommand = (paneCommands[paneId] || "").trim();
+    if (uiWorkspace.kind === "ssh" && uiWorkspace.ssh) {
+      const remoteLaunch = rawCommand
+        ? `cd ${remotePathExpr(uiWorkspace.ssh.remotePath)} && ${rawCommand}; exec bash -l`
+        : `cd ${remotePathExpr(uiWorkspace.ssh.remotePath)} && exec bash -l`;
+      const sshArgv = buildSshArgv(uiWorkspace.ssh, remoteLaunch, {
+        tty: true,
+        passwordAuth: Boolean(sshAskpass),
+      });
+      return pty.spawn("ssh", sshArgv, {
+        name: "xterm-256color",
+        cols: 120,
+        rows: 36,
+        cwd: homedir(),
+        env: { ...process.env, ...sshAskpass?.env } as Record<string, string>,
+      });
+    }
+    const shell = resolveInteractiveShellForPty();
     const launchScript = rawCommand ? `${rawCommand}; exec ${shell}` : `exec ${shell}`;
     try {
       // Use `-c` (not `-lc`) so panes start as normal interactive shells without forcing a login-shell profile pass.
@@ -1118,27 +1448,28 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       return;
     }
     const url = new URL(req.url ?? "/", `http://127.0.0.1:${options.port}`);
-    const paneId = url.pathname.split("/").pop() as PaneId;
-    if (!paneId || !["1", "2", "3", "4", "5"].includes(paneId)) {
+    const session = parseMainPaneSession(url.pathname);
+    if (!session) {
       logMainPane(`reject invalid pane id path=${url.pathname}`);
       ws.close(1008, "invalid pane id");
       return;
     }
+    const { key: sessionKey, spawnAs } = session;
 
-    closeMainPane(paneId);
+    closeMainPane(sessionKey);
     let ptyProcess: pty.IPty;
     try {
-      ptyProcess = spawnMainPane(paneId);
-      logMainPane(`spawned pane=${paneId} cwd=${uiWorkspace.dir}`);
+      ptyProcess = spawnMainPane(spawnAs);
+      logMainPane(`spawned pane=${sessionKey} cwd=${uiWorkspace.dir}`);
     } catch (error) {
-      logMainPane(`spawn failed pane=${paneId} error=${(error as Error).message}`);
+      logMainPane(`spawn failed pane=${sessionKey} error=${(error as Error).message}`);
       if (ws.readyState === WebSocket.OPEN) {
-        ws.send(`\r\n[failed to start pane ${paneId}: ${(error as Error).message}]\r\n`);
+        ws.send(`\r\n[failed to start pane ${sessionKey}: ${(error as Error).message}]\r\n`);
       }
       ws.close(1011, "pty spawn failed");
       return;
     }
-    mainPaneSessions.set(paneId, { ws, ptyProcess });
+    mainPaneSessions.set(sessionKey, { ws, ptyProcess });
 
     ptyProcess.onData((data) => {
       if (ws.readyState === WebSocket.OPEN) {
@@ -1146,11 +1477,11 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       }
     });
     ptyProcess.onExit(({ exitCode }) => {
-      logMainPane(`pane exit pane=${paneId} code=${exitCode}`);
+      logMainPane(`pane exit pane=${sessionKey} code=${exitCode}`);
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(`\r\n[process exited: ${exitCode}]\r\n`);
       }
-      closeMainPane(paneId);
+      closeMainPane(sessionKey);
     });
 
     ws.on("message", (payload: Buffer) => {
@@ -1161,7 +1492,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
           cols?: number;
           rows?: number;
         };
-        const live = mainPaneSessions.get(paneId);
+        const live = mainPaneSessions.get(sessionKey);
         if (!live) {
           return;
         }
@@ -1175,8 +1506,8 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       }
     });
     ws.on("close", () => {
-      logMainPane(`ws closed pane=${paneId}`);
-      closeMainPane(paneId);
+      logMainPane(`ws closed pane=${sessionKey}`);
+      closeMainPane(sessionKey);
     });
   });
 
@@ -1343,7 +1674,11 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     const nativeConfig = forceCursorNativeConfig(config);
     const executionMode = payload.executionMode === "external" ? "external" : "cursor";
     const cursorExe = (nativeConfig.cursorCommand || "").trim() || "cursor-agent";
-    const id = (payload.sessionId || "").trim() || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const requestedRaw = (payload.sessionId || "").trim();
+    if (requestedRaw && !isSafeSessionId(requestedRaw)) {
+      throw new Error("invalid session id");
+    }
+    const id = requestedRaw || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const rawArgs = parseArgs(payload.args ?? "");
     const { stripped: baseArgsNoResume, removed: removedResumeIds } = stripResumeArgs(rawArgs);
     const baseArgs = baseArgsNoResume;
@@ -1373,7 +1708,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
         // New session or failed to read
       }
     }
-    const spawnCwd = existing?.projectRoot || uiWorkspace.dir;
+    const spawnCwd = existing?.projectRoot || agentWorkspaceDir();
     const storedCursorSessionId = existing?.cursorSessionId || diskCursorSessionId || "";
     let { resumeId: resumeSessionId, droppedArgIds: droppedResumeIds } = resolveCursorResumeId({
       payloadSessionId: requestedResumeId,
@@ -1442,11 +1777,11 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       ? payload.attachmentIds.slice(0, MAX_ATTACHMENTS_PER_SEND).map((value) => String(value))
       : [];
     const attachmentBlock = buildAttachmentPromptBlock(
-      resolveStoredAttachments(uiWorkspace.dir, attachmentIds).map((item) => item.absPath),
+      resolveStoredAttachments(sessionFilesRoot(), attachmentIds).map((item) => item.absPath),
     );
     const customModeSkill = String(payload.customModeSkill || "").trim();
     const slashExpanded = expandSlashPrompt({
-      projectRoot: spawnCwd,
+      projectRoot: sessionFilesRoot(),
       userHomedir: homedir(),
       invocations: payload.slashInvocations,
       customModeSkill,
@@ -1454,17 +1789,21 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     });
     const prompt = attachmentBlock ? `${slashExpanded}\n\n${attachmentBlock}` : slashExpanded;
     const planId = String(payload.planId || "").trim();
-    const graphSeedEnabled = payload.graphSeed !== false && !resumeSessionId;
+    const graphSeedEnabled =
+      payload.graphSeed !== false && !resumeSessionId && uiWorkspace.kind !== "ssh";
     const graphPreamble = graphSeedEnabled ? buildAgentGraphContextPreamble(graphService, uiWorkspace.dir, prompt) : "";
     const planContext = planId && !resumeSessionId ? await readPlanMarkdown(planId) : null;
     let selectedModelError: string | undefined;
     let initModelVerified = false;
     // Preload the id→label map so we can validate `system.init` synchronously below.
-    const cursorModelLabels =
-      executionMode === "cursor" && !isGenericCursorModel(modelPreference)
-        ? await loadCursorModelLabels()
-        : undefined;
-    const expectedCursorLabel = cursorModelLabels?.get(modelPreference.trim().toLowerCase());
+    let expectedCursorLabel: string | undefined;
+    if (executionMode === "cursor" && !isGenericCursorModel(modelPreference)) {
+      void loadCursorModelLabels()
+        .then((labels) => {
+          expectedCursorLabel = labels.get(modelPreference.trim().toLowerCase());
+        })
+        .catch(() => undefined);
+    }
     const planPreamble =
       planContext && planContext.ok
         ? `## Active plan context\n\nPlan: ${planContext.title}\nPlan ID: ${planContext.id}\n\n${planContext.markdown.slice(0, 12000)}`
@@ -1634,7 +1973,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
         session.endedAt = new Date().toISOString();
         session.errorOutput += `${errorMessage}\n`;
         pushEvent("stderr", `${errorMessage}\n`);
-        pushEvent("status", "❌ External run failed.");
+        pushEvent("status", errorMessage === "Stopped." ? "Stopped." : "❌ External run failed.");
         void persistRecord(true);
         finalizeRun(id, "error", 1, session.endedAt);
         void upsertLocalSessionIndex({
@@ -1648,7 +1987,18 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
         }, spawnCwd);
         pushDone();
       };
+      const runAbort = new AbortController();
+      if (signal?.aborted) {
+        runAbort.abort();
+      } else if (signal) {
+        signal.addEventListener("abort", () => runAbort.abort(), { once: true });
+      }
+      externalRunAborts.set(id, runAbort);
+      void (async () => {
       try {
+        if (runAbort.signal.aborted) {
+          throw new Error("Stopped.");
+        }
         const model = (payload.modelPreference || "").trim();
         if (!model) {
           throw new Error("External mode requires a selected external model.");
@@ -1717,6 +2067,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
           messages,
           deepseekBaseUrl: config.deepseekBaseUrl,
           universalBaseUrl,
+          signal: runAbort.signal,
         });
         session.output += output;
         capSessionBuffers(session);
@@ -1738,54 +2089,123 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
         }, spawnCwd);
         pushDone();
       } catch (error) {
-        completeError(error instanceof Error ? error.message : String(error));
+        completeError(
+          runAbort.signal.aborted ? "Stopped." : error instanceof Error ? error.message : String(error),
+        );
+      } finally {
+        externalRunAborts.delete(id);
       }
+      })();
       return session;
     }
 
     pushEvent(
       "status",
-      `Spawn: ${cursorExe} ${args.join(" ")} | modelPreference=${modelPreference || "(empty)"}`,
+      uiWorkspace.kind === "ssh" && uiWorkspace.ssh
+        ? `Spawn (local cursor-agent, SSH files ${sshDestination(uiWorkspace.ssh)}:${uiWorkspace.ssh.remotePath}): ${cursorExe} ${args.join(" ")} | modelPreference=${modelPreference || "(empty)"}`
+        : `Spawn: ${cursorExe} ${args.join(" ")} | modelPreference=${modelPreference || "(empty)"}`,
     );
+    let finishAgentRun: (code: number | null, spawnError?: string) => void = () => undefined;
     const child = spawn(cursorExe, args, {
       stdio: ["pipe", "pipe", "pipe"],
       cwd: spawnCwd,
       env: process.env,
+      detached: true,
     });
     agentRunChildProcesses.set(id, child);
 
     child.on("error", (error) => {
-      agentRunChildProcesses.delete(id);
-      session.status = "error";
-      session.error = error.message;
-      session.endedAt = new Date().toISOString();
-      pushEvent("status", `spawn error: ${error.message}`);
-      void persistRecord(true);
-      finalizeRun(id, "error", 1, session.endedAt);
+      finishAgentRun(1, error.message);
     });
 
-    let stdoutBuffer = "";
-    child.stdout?.on("data", (buf: Buffer) => {
-      stdoutBuffer += buf.toString("utf8");
-      if (stdoutBuffer.length > MAX_STDOUT_LINE_BUFFER) {
-        const dropped = stdoutBuffer.length - MAX_STDOUT_LINE_BUFFER;
-        stdoutBuffer = stdoutBuffer.slice(-MAX_STDOUT_LINE_BUFFER);
-        pushEvent("status", `stdout line buffer exceeded; dropped ${dropped} chars without a newline.`);
-      }
-      const lines = stdoutBuffer.split("\n");
-      stdoutBuffer = lines.pop() || "";
+    const seenQuestionKeys = new Set<string>();
+    const launchedSubagentTitles: string[] = [];
+    const stdoutState: StdoutLineState = { buffer: "", dropUntilNewline: false };
+    let subagentPoll: ReturnType<typeof setInterval> | undefined;
 
-      for (const line of lines) {
-        if (!line.trim()) continue;
+    const transcriptBacked = () =>
+      (session.liveSubagents ?? []).some((row) => (row.steps?.length ?? 0) > 0);
+
+    let subagentSyncChain: Promise<void> = Promise.resolve();
+    const syncSubagentTraces = (parentFinished = false) => {
+      const run = subagentSyncChain.then(async () => {
+        const chatId = session.cursorSessionId || "";
+        if (!isCursorChatSessionId(chatId)) {
+          return;
+        }
+        let traces: LiveSubagentRow[] = [];
+        try {
+          traces = await readCursorSubagentTraces({
+            workspaceRoot: spawnCwd,
+            cursorSessionId: chatId,
+            titles: launchedSubagentTitles,
+            parentFinished,
+          });
+        } catch {
+          return;
+        }
+        if (!traces.length) {
+          return;
+        }
+        const previous = new Map((session.liveSubagents ?? []).map((row) => [row.id, row]));
+        session.liveSubagents = traces;
+        for (const trace of traces) {
+          const prev = previous.get(trace.id);
+          const prevCount = prev?.steps?.length ?? 0;
+          for (const step of (trace.steps ?? []).slice(prevCount)) {
+            pushEvent("tool", `▸ ${trace.name} · ${step.label}`);
+          }
+          if (trace.status === "done" && prev?.status !== "done") {
+            pushEvent("status", `▸ ${trace.name} · finished`);
+          }
+        }
+      });
+      subagentSyncChain = run.catch(() => undefined);
+      return run;
+    };
+
+    const stopSubagentPoll = () => {
+      if (subagentPoll) {
+        clearInterval(subagentPoll);
+        subagentPoll = undefined;
+      }
+    };
+    child.stdout?.on("data", (buf: Buffer) => {
+      const taken = takeCompleteStdoutLines(stdoutState, buf.toString("utf8"), MAX_STDOUT_LINE_BUFFER);
+      if (taken.dropped) {
+        pushEvent("status", "stdout line buffer exceeded; discarded the incomplete line.");
+      }
+
+      for (const line of taken.lines) {
+        consumeStdoutLine(line);
+      }
+      void persistRecord();
+    });
+
+    function consumeStdoutLine(line: string): void {
+        if (!line.trim()) return;
         try {
           const data = JSON.parse(line);
+          const asked = parseStreamAskQuestion(data);
+          if (asked) {
+            if (!seenQuestionKeys.has(asked.key)) {
+              seenQuestionKeys.add(asked.key);
+              pushEvent("question", JSON.stringify({ state: "pending", title: asked.title, questions: asked.questions }));
+            }
+          }
           const liveSubagent = extractLiveSubagentEvents(data);
           if (liveSubagent) {
-            upsertLiveSubagent(liveSubagent);
-            pushEvent(
-              "system",
-              `subagent ${liveSubagent.name}: ${liveSubagent.status} ${liveSubagent.summary}`.trim(),
-            );
+            const title = liveSubagent.summary.trim();
+            if (title && title.length <= 120 && !launchedSubagentTitles.includes(title)) {
+              launchedSubagentTitles.push(title);
+            }
+            if (!transcriptBacked()) {
+              upsertLiveSubagent(liveSubagent);
+              pushEvent(
+                "system",
+                `subagent ${liveSubagent.name}: ${liveSubagent.status} ${liveSubagent.summary}`.trim(),
+              );
+            }
           }
           if (data.type === "system" && data.subtype === "init") {
             const cursorChatId = typeof data.session_id === "string" ? data.session_id.trim() : "";
@@ -1796,11 +2216,12 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
             }
             const reportedLabel = typeof data.model === "string" ? data.model.trim() : "";
             if (!isGenericCursorModel(modelPreference) && expectedCursorLabel) {
-              const expected = expectedCursorLabel.trim().toLowerCase();
               const reported = reportedLabel.toLowerCase();
               if (!reported) {
                 // No label reported (older cursor-agent); skip strict check, fall through to result.
-              } else if (reported === expected) {
+              } else if (
+                cursorModelLabelsMatch(expectedCursorLabel, reportedLabel, modelPreference)
+              ) {
                 initModelVerified = true;
                 pushEvent("status", `Model verified: ${reportedLabel} (${modelPreference}).`);
               } else {
@@ -1812,9 +2233,14 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
                 pushEvent("stderr", `${selectedModelError}\n`);
                 pushEvent("status", `❌ ${selectedModelError}`);
                 if (!child.killed) {
-                  child.kill("SIGTERM");
+                  try {
+                    signalAgentChild(child, "SIGTERM");
+                    scheduleAgentKill(id, child);
+                  } catch {
+                    // process already exited
+                  }
                 }
-                continue;
+                return;
               }
             }
           } else if (data.type === "assistant" && data.message?.content) {
@@ -1883,9 +2309,14 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
                 pushEvent("stderr", `${selectedModelError}\n`);
                 pushEvent("status", `❌ ${selectedModelError}`);
                 if (!child.killed) {
-                  child.kill("SIGTERM");
+                  try {
+                    signalAgentChild(child, "SIGTERM");
+                    scheduleAgentKill(id, child);
+                  } catch {
+                    // process already exited
+                  }
                 }
-                continue;
+                return;
               }
               if (data.usage) {
                 recordRunUsage(id, {
@@ -1905,13 +2336,11 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
             }
           }
         } catch {
-          session.output += `${line}\n`;
+          session.errorOutput += `${line}\n`;
           capSessionBuffers(session);
-          pushEvent("assistant", `${line}\n`);
+          pushEvent("stderr", `${line}\n`);
         }
-      }
-      void persistRecord();
-    });
+    }
     child.stderr?.on("data", (buf: Buffer) => {
       const chunk = buf.toString("utf8");
       session.errorOutput += chunk;
@@ -1922,20 +2351,47 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
 
     child.stdin?.write(`${effectivePrompt}\n`);
     child.stdin?.end();
+    void syncSubagentTraces(false);
+    subagentPoll = setInterval(() => {
+      void syncSubagentTraces(false);
+    }, 1500);
 
-    child.on("close", (code: number | null) => {
+    finishAgentRun = (code: number | null, spawnError?: string) => {
+      stopSubagentPoll();
       agentRunChildProcesses.delete(id);
+      const timer = agentStopTimers.get(id);
+      if (timer) {
+        clearTimeout(timer);
+        agentStopTimers.delete(id);
+      }
+      finishAgentRun = () => undefined;
       void (async () => {
-        session.exitCode = selectedModelError ? 1 : code ?? 1;
-        session.status = selectedModelError ? "error" : session.exitCode === 0 ? "done" : "error";
-        session.endedAt = new Date().toISOString();
-        const msg =
-          selectedModelError
-            ? `❌ ${selectedModelError}`
-            : session.exitCode === 0
-            ? "✨ Session closed successfully."
-            : `❌ Session ended with error (exit code: ${session.exitCode})`;
-        pushEvent("status", msg);
+        if (!spawnError) {
+          const trailing = trailingJsonLine(stdoutState.buffer);
+          stdoutState.buffer = "";
+          if (trailing) {
+            consumeStdoutLine(trailing);
+          }
+          await syncSubagentTraces(true);
+        }
+        if (spawnError) {
+          session.exitCode = 1;
+          session.status = "error";
+          session.error = spawnError;
+          session.endedAt = new Date().toISOString();
+          pushEvent("status", `spawn error: ${spawnError}`);
+        } else {
+          session.exitCode = selectedModelError ? 1 : code ?? 1;
+          session.status = selectedModelError ? "error" : session.exitCode === 0 ? "done" : "error";
+          session.endedAt = new Date().toISOString();
+          const msg =
+            selectedModelError
+              ? `❌ ${selectedModelError}`
+              : session.exitCode === 0
+              ? "✨ Session closed successfully."
+              : `❌ Session ended with error (exit code: ${session.exitCode})`;
+          pushEvent("status", msg);
+        }
         void persistRecord(true);
         finalizeRun(id, session.status, session.exitCode ?? null, session.endedAt);
         void upsertLocalSessionIndex({
@@ -1957,6 +2413,10 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
         sessionWrittenPaths.delete(id);
         evictIdleSessions(sessions);
       })();
+    };
+
+    child.on("close", (code: number | null) => {
+      finishAgentRun(code, undefined);
     });
 
     return session;
@@ -2076,7 +2536,6 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       const session = await startAgentSession({
         prompt,
         graphSeed: false,
-        sessionId: run.agentSessionId || undefined,
       });
       scriptStore.updateRun(runId, { agentSessionId: session.id });
       const poll = setInterval(() => {
@@ -2182,11 +2641,17 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
 
     const previewTarget = resolvePreviewTarget(url, req.headers, options.port, options.token);
     if (previewTarget) {
+      if (sendIfSshGated(res, "preview")) {
+        return;
+      }
       proxyPreviewHttp(req, res, previewTarget);
       return;
     }
 
     if (url.pathname === "/api/preview/probe" && req.method === "GET") {
+      if (sendIfSshGated(res, "preview")) {
+        return;
+      }
       const port = Number(url.searchParams.get("port"));
       if (!isValidPreviewPort(port, options.port)) {
         sendJson(res, 400, { ok: false, error: "invalid port" });
@@ -2198,17 +2663,22 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     }
 
     if (url.pathname === "/api/preview/chrome" && req.method === "GET") {
+      if (sendIfSshGated(res, "preview")) {
+        return;
+      }
       const chromePath = findChromeExecutable();
       sendJson(res, 200, { ok: true, available: Boolean(chromePath), path: chromePath ?? null });
       return;
     }
 
     if (url.pathname === "/api/workspace/cwd" && req.method === "GET") {
-      sendJson(res, 200, {
-        cwd: uiWorkspace.dir,
-        launchRoot: winnowLaunchRoot,
-        transcriptDir: cursorTranscriptDirForUi(),
-      });
+      sendJson(res, 200, workspaceCwdPayload());
+      return;
+    }
+
+    if (url.pathname === "/api/mcp/status" && req.method === "GET") {
+      const status = listConfiguredMcpServers(agentWorkspaceDir());
+      sendJson(res, 200, { ok: true, ...status });
       return;
     }
 
@@ -2289,6 +2759,9 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     }
 
     if (url.pathname === "/api/dashboard/disk" && req.method === "GET") {
+      if (sendIfSshGated(res, "fs")) {
+        return;
+      }
       try {
         const body = await buildDiskDashboard({
           volumePath: uiWorkspace.dir,
@@ -2304,6 +2777,10 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     if (url.pathname === "/api/projects" && req.method === "GET") {
       const projects = await listProjects();
       sendJson(res, 200, { projects });
+      return;
+    }
+
+    if (url.pathname.startsWith("/api/plans") && sendIfSshGated(res, "plans")) {
       return;
     }
 
@@ -2450,6 +2927,10 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       return;
     }
 
+    if (url.pathname.startsWith("/api/processes") && sendIfSshGated(res, "processes")) {
+      return;
+    }
+
     if (url.pathname === "/api/processes" && req.method === "GET") {
       sendJson(res, 200, { ok: true, processes: processManager.list() });
       return;
@@ -2491,6 +2972,10 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       const tail = Number(url.searchParams.get("tail") ?? "200");
       const body = await processManager.readLog(id, Number.isFinite(tail) ? tail : 200);
       sendJson(res, body.ok ? 200 : 400, body);
+      return;
+    }
+
+    if (url.pathname.startsWith("/api/scripts") && sendIfSshGated(res, "processes")) {
       return;
     }
 
@@ -2786,10 +3271,24 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       return;
     }
 
+    if (url.pathname.startsWith("/api/graph/") && sendIfSshGated(res, "graph")) {
+      return;
+    }
+
     if (url.pathname === "/api/graph/rebuild" && req.method === "POST") {
       try {
         const result = await graphService.rebuild(uiWorkspace.dir);
         sendJson(res, 200, result);
+      } catch (error) {
+        sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
+      }
+      return;
+    }
+
+    if (url.pathname === "/api/graph/technical-seed" && req.method === "GET") {
+      try {
+        const seed = graphService.technicalSeed(uiWorkspace.dir);
+        sendJson(res, 200, { ok: true, ...seed });
       } catch (error) {
         sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
       }
@@ -2991,18 +3490,23 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
 
     if (url.pathname === "/api/workspace/cwd" && req.method === "POST") {
       try {
-        const payload = (await readJsonBody(req)) as { path?: string; reset?: boolean };
-        const previousDir = uiWorkspace.dir;
+        const payload = (await readJsonBody(req)) as {
+          path?: string;
+          reset?: boolean;
+          identityFile?: string;
+          password?: string;
+        };
+        const previousDir =
+          uiWorkspace.kind === "ssh" && uiWorkspace.ssh
+            ? formatWorkspaceRef(uiWorkspace.ssh)
+            : uiWorkspace.dir;
         if (payload.reset) {
           const next = await applyWorkspaceDir(winnowLaunchRoot, true);
-          await registerProject(next);
           void rebuildAndWriteProjectDocsIndex(next).catch(() => {});
           notifyRunningAgentsOfCwdChange(previousDir, next);
           sendJson(res, 200, {
             ok: true,
-            cwd: next,
-            transcriptDir: cursorTranscriptDirForUi(),
-            launchRoot: winnowLaunchRoot,
+            ...workspaceCwdPayload(),
             runningCount: countRunningSessions(sessions.values()),
           });
           return;
@@ -3012,20 +3516,26 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
           sendJson(res, 400, { ok: false, error: "path is required unless reset is true" });
           return;
         }
-        const candidate = resolveUiPath(raw);
-        const next = await applyWorkspaceDir(candidate, true);
-        await registerProject(next);
-        void rebuildAndWriteProjectDocsIndex(next).catch(() => {});
+        const next = await applyWorkspaceInput(raw, true, {
+          identityFile: payload.identityFile,
+          password: typeof payload.password === "string" ? payload.password : undefined,
+        });
+        if (uiWorkspace.kind === "local") {
+          void rebuildAndWriteProjectDocsIndex(uiWorkspace.dir).catch(() => {});
+        }
         notifyRunningAgentsOfCwdChange(previousDir, next);
         sendJson(res, 200, {
           ok: true,
-          cwd: next,
-          transcriptDir: cursorTranscriptDirForUi(),
-          launchRoot: winnowLaunchRoot,
+          ...workspaceCwdPayload(),
           runningCount: countRunningSessions(sessions.values()),
         });
       } catch (error) {
-        sendJson(res, 400, { ok: false, error: (error as Error).message });
+        const err = error as Error & { authRequired?: boolean };
+        sendJson(res, 400, {
+          ok: false,
+          error: err.message,
+          authRequired: Boolean(err.authRequired),
+        });
       }
       return;
     }
@@ -3045,7 +3555,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
 
     if (url.pathname === "/api/workspace" && req.method === "GET") {
       const workspace = await getWorkspaceChanges();
-      sendJson(res, 200, workspace);
+      sendJson(res, 200, { ...workspace, kind: uiWorkspace.kind, capabilities: workspaceCapabilities(uiWorkspace.kind) });
       return;
     }
 
@@ -3069,6 +3579,9 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     }
 
     if (url.pathname === "/api/workspace/docs-index" && req.method === "GET") {
+      if (sendIfSshGated(res, "docs")) {
+        return;
+      }
       try {
         const refresh = url.searchParams.get("refresh") === "1";
         let index = await readProjectDocsIndex(uiWorkspace.dir);
@@ -3083,6 +3596,9 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     }
 
     if (url.pathname === "/api/workspace/doc" && req.method === "GET") {
+      if (sendIfSshGated(res, "docs")) {
+        return;
+      }
       try {
         const rel = url.searchParams.get("path") ?? "";
         const abs = resolveDocFilePath(uiWorkspace.dir, rel);
@@ -3116,6 +3632,9 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     }
 
     if (url.pathname === "/api/fs/list" && req.method === "GET") {
+      if (sendIfSshGated(res, "fs")) {
+        return;
+      }
       try {
         const target = url.searchParams.get("path") ?? undefined;
         const result = await listDirectory(target);
@@ -3127,6 +3646,9 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     }
 
     if (url.pathname === "/api/fs/preview" && req.method === "GET") {
+      if (sendIfSshGated(res, "fs")) {
+        return;
+      }
       try {
         const target = url.searchParams.get("path") ?? undefined;
         if (!target) {
@@ -3142,6 +3664,9 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     }
 
     if (url.pathname === "/api/fs/open" && req.method === "POST") {
+      if (sendIfSshGated(res, "fs")) {
+        return;
+      }
       try {
         const payload = (await readJsonBody(req)) as { path: string };
         const raw = payload.path?.trim();
@@ -3398,7 +3923,17 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       try {
         const limit = Number(url.searchParams.get("limit") ?? "20");
         const explicitDir = url.searchParams.get("dir") ?? undefined;
-        const max = Number.isFinite(limit) ? limit : 20;
+        const max = clampTranscriptListLimit(Number.isFinite(limit) ? limit : 20);
+        if (explicitDir) {
+          const allowedDirs = [agentTranscriptDirForWorkspaceRoot(uiWorkspace.dir)];
+          if (uiWorkspace.kind === "ssh" && uiWorkspace.mountPath) {
+            allowedDirs.push(agentTranscriptDirForWorkspaceRoot(uiWorkspace.mountPath));
+          }
+          if (!isTranscriptDirAllowed(explicitDir, allowedDirs)) {
+            sendJson(res, 400, { ok: false, error: "transcript dir is outside this workspace" });
+            return;
+          }
+        }
         const local = await listLocalSessions(max);
         const envTranscripts = Boolean(process.env.WINNOW_AGENT_TRANSCRIPTS_DIR?.trim());
         let cursor: SessionSummary[];
@@ -3409,6 +3944,9 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
         } else if (envTranscripts) {
           transcriptDirLabel = getTranscriptDir();
           cursor = await listCursorSessions(max, transcriptDirLabel).catch(() => []);
+        } else if (uiWorkspace.kind === "ssh" && uiWorkspace.mountPath) {
+          transcriptDirLabel = agentTranscriptDirForWorkspaceRoot(uiWorkspace.mountPath);
+          cursor = await listCursorSessionsForWorkspaceRoot(uiWorkspace.mountPath, max).catch(() => []);
         } else {
           transcriptDirLabel = agentTranscriptDirForWorkspaceRoot(uiWorkspace.dir);
           cursor = await listCursorSessionsForWorkspaceRoot(uiWorkspace.dir, max).catch(() => []);
@@ -3446,7 +3984,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
             projectRoot,
           });
         }
-        const merged = [...byId.values()]
+        const ranked = [...byId.values()]
           .sort((a, b) => {
             const ar = a.status === "running" ? 1 : 0;
             const br = b.status === "running" ? 1 : 0;
@@ -3467,6 +4005,17 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
               projectRoot: live?.projectRoot ?? s.projectRoot,
             };
           });
+        const merged = await Promise.all(
+          ranked.map(async (sessionRow) => {
+            const chatId = sessionRow.cursorSessionId || "";
+            const root = sessionRow.projectRoot || uiWorkspace.dir;
+            if (!isCursorChatSessionId(chatId)) {
+              return { ...sessionRow, subagentCount: 0 };
+            }
+            const subagentCount = await countCursorSubagentFiles(root, chatId);
+            return { ...sessionRow, subagentCount };
+          }),
+        );
         sendJson(res, 200, {
           sessions: merged,
           dir: transcriptDirLabel,
@@ -3474,6 +4023,52 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
           cwd: uiWorkspace.dir,
           runningCount: countRunningSessions(sessions.values()),
           maxConcurrent: MAX_CONCURRENT_AGENT_RUNS,
+        });
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: (error as Error).message });
+      }
+      return;
+    }
+
+    const subagentListMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/subagents$/);
+    if (subagentListMatch && req.method === "GET") {
+      try {
+        const id = decodeURIComponent(subagentListMatch[1] || "").trim();
+        const live = sessions.get(id);
+        let cursorSessionId = live?.cursorSessionId || "";
+        let projectRoot = live?.projectRoot || uiWorkspace.dir;
+        if (!isCursorChatSessionId(cursorSessionId)) {
+          try {
+            const record = JSON.parse(await readFile(localSessionRecordPath(id, projectRoot), "utf8")) as LocalSessionRecord;
+            cursorSessionId = record.cursorSessionId || cursorSessionId;
+            projectRoot = record.projectRoot || projectRoot;
+          } catch {
+            if (isCursorChatSessionId(id)) {
+              cursorSessionId = id;
+            }
+          }
+        }
+        if (!isCursorChatSessionId(cursorSessionId)) {
+          sendJson(res, 200, { ok: true, sessionId: id, cursorSessionId: null, agents: [] });
+          return;
+        }
+        const traces = await readCursorSubagentTraces({
+          workspaceRoot: projectRoot,
+          cursorSessionId,
+          parentFinished: live ? live.status !== "running" : true,
+        });
+        const named = traces.map((trace) => {
+          const liveRow = live?.liveSubagents?.find((row) => row.id === trace.id);
+          if (!liveRow?.name || liveRow.name === trace.id) {
+            return trace;
+          }
+          return { ...trace, name: liveRow.name };
+        });
+        sendJson(res, 200, {
+          ok: true,
+          sessionId: id,
+          cursorSessionId,
+          agents: named,
         });
       } catch (error) {
         sendJson(res, 400, { ok: false, error: (error as Error).message });
@@ -3551,7 +4146,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     if (url.pathname === "/api/attachments" && req.method === "POST") {
       try {
         const body = (await readJsonBody(req)) as { mime?: string; dataBase64?: string };
-        const saved = await saveAttachment(uiWorkspace.dir, {
+        const saved = await saveAttachment(sessionFilesRoot(), {
           mime: String(body.mime ?? ""),
           dataBase64: String(body.dataBase64 ?? ""),
         });
@@ -3622,13 +4217,22 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
         sendJson(res, 200, { ok: true, stopped: false, message: "session not running" });
         return;
       }
+      const runAbort = externalRunAborts.get(id);
+      if (runAbort) {
+        runAbort.abort();
+      }
       const child = agentRunChildProcesses.get(id);
       if (!child || child.killed) {
+        if (runAbort) {
+          sendJson(res, 200, { ok: true, stopped: true });
+          return;
+        }
         sendJson(res, 200, { ok: true, stopped: false, message: "no active process handle" });
         return;
       }
       try {
-        child.kill("SIGTERM");
+        signalAgentChild(child, "SIGTERM");
+        scheduleAgentKill(id, child);
         sendJson(res, 200, { ok: true, stopped: true });
       } catch (error) {
         sendJson(res, 500, {
@@ -3673,7 +4277,7 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
 
     if (url.pathname === "/api/agent/overlaps" && req.method === "GET") {
       try {
-        const payload = await runningOverlapPayload();
+        const payload = await runningOverlapPayload(url.searchParams.get("resolver") === "1");
         sendJson(res, 200, { ok: true, ...payload });
       } catch (error) {
         sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
@@ -3798,6 +4402,10 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
       return;
     }
     if (url.pathname === "/ws/preview/chrome") {
+      if (uiWorkspace.kind === "ssh") {
+        socket.destroy();
+        return;
+      }
       chromePreviewWs.handleUpgrade(req, socket, head, (ws: WebSocket) => {
         chromePreviewWs.emit("connection", ws, req);
       });
@@ -3805,6 +4413,10 @@ export async function runUiServer(baseConfig: WinnowConfig, options: UiOptions):
     }
     const previewTarget = resolvePreviewTarget(url, req.headers, options.port, options.token);
     if (previewTarget) {
+      if (uiWorkspace.kind === "ssh") {
+        socket.destroy();
+        return;
+      }
       proxyPreviewWebSocket(req, socket, head, previewTarget);
       return;
     }

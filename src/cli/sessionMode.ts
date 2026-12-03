@@ -3,7 +3,7 @@ import { stdin, stdout } from "node:process";
 import { WinnowConfig } from "../config/schema.js";
 import { saveProjectProfile } from "../config/projectProfile.js";
 import { runWinnowSession } from "../pipeline/session.js";
-import { createCursorSession, listCursorSessions } from "../cursor/sessionUtils.js";
+import { createCursorSession, isCursorChatSessionId, listCursorSessions } from "../cursor/sessionUtils.js";
 
 export async function runInteractiveSession(
   baseConfig: WinnowConfig,
@@ -73,6 +73,13 @@ export async function runInteractiveSession(
         newId = sessions[index].id;
       }
 
+      if (!isCursorChatSessionId(newId)) {
+        stdout.write(
+          "[winnow] Continue needs a Cursor chat UUID so the model can load native thread context. " +
+            "Uncheck continue to start a new chat, or run this session once so Winnow can store the id from cursor-agent.\n",
+        );
+        continue;
+      }
       config.sessionId = newId;
       stdout.write(`[winnow] switched to session: ${config.sessionId}\n`);
       await persist();

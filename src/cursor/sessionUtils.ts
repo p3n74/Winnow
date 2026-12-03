@@ -1,8 +1,8 @@
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
-import { readdir, readFile, realpath, stat } from "node:fs/promises";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { open, readdir, realpath, stat } from "node:fs/promises";
 
 const execAsync = promisify(exec);
 
@@ -24,6 +24,49 @@ const CURSOR_CHAT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 /** Cursor `--resume` only accepts chat UUIDs. Winnow's `<timestamp>-<rand>` ids are not valid. */
 export function isCursorChatSessionId(value: string): boolean {
   return CURSOR_CHAT_ID_RE.test(String(value || "").trim());
+}
+
+/** Session ids are filename stems. Reject path separators and `..`. */
+export function isSafeSessionId(id: string): boolean {
+  const value = String(id || "").trim();
+  return Boolean(value) && !value.includes("/") && !value.includes("\\") && !value.includes("..");
+}
+
+/** Absolute path of `{sessionsDir}/{id}.json`, refused when it leaves `sessionsDir`. */
+export function sessionRecordFilePath(sessionsDir: string, id: string): string {
+  if (!isSafeSessionId(id)) {
+    throw new Error("invalid session id");
+  }
+  const root = resolve(sessionsDir);
+  const target = resolve(root, `${id.trim()}.json`);
+  const rel = relative(root, target);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+    throw new Error("session path escapes sessions directory");
+  }
+  return target;
+}
+
+export const MAX_TRANSCRIPT_LIST = 50;
+const TRANSCRIPT_PREVIEW_TAIL_BYTES = 8192;
+
+export function clampTranscriptListLimit(limit: number): number {
+  if (!Number.isFinite(limit) || limit < 1) {
+    return 20;
+  }
+  return Math.min(MAX_TRANSCRIPT_LIST, Math.floor(limit));
+}
+
+/** True when `requestedDir` is the allowed directory or a folder inside it. */
+export function isTranscriptDirAllowed(requestedDir: string, allowedDirs: string[]): boolean {
+  const abs = resolve(requestedDir);
+  return allowedDirs.some((dir) => {
+    const root = resolve(dir);
+    if (abs === root) {
+      return true;
+    }
+    const rel = relative(root, abs);
+    return Boolean(rel) && !rel.startsWith("..") && !isAbsolute(rel);
+  });
 }
 
 export function resolveCursorResumeId(input: {
@@ -79,44 +122,74 @@ async function resolvedWorkspaceRootsForTranscripts(projectRootAbsolute: string)
   return [...roots];
 }
 
-async function readTranscriptSummariesInDir(transcriptDir: string): Promise<SessionSummary[]> {
+async function readTranscriptPreviewTail(file: string): Promise<string> {
+  const handle = await open(file, "r");
   try {
-    const files = (await readdir(transcriptDir))
-      .filter((name) => name.endsWith(".jsonl"))
-      .map((name) => join(transcriptDir, name));
-
-    const summaries: SessionSummary[] = [];
-    for (const file of files) {
+    const info = await handle.stat();
+    const start = Math.max(0, info.size - TRANSCRIPT_PREVIEW_TAIL_BYTES);
+    const length = info.size - start;
+    if (length <= 0) {
+      return "(no text preview)";
+    }
+    const buf = Buffer.alloc(length);
+    await handle.read(buf, 0, length, start);
+    const lines = buf.toString("utf8").split("\n").filter(Boolean);
+    if (start > 0 && lines.length > 1) {
+      lines.shift();
+    }
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
       try {
-        const fileInfo = await stat(file);
-        const content = await readFile(file, "utf8");
-        const lines = content.trim().split("\n").filter(Boolean);
-        let preview = "";
-        for (let i = lines.length - 1; i >= 0; i -= 1) {
-          try {
-            const row = JSON.parse(lines[i]) as Record<string, unknown>;
-            preview = readStringDeep(row).slice(0, 160);
-            if (preview) break;
-          } catch {
-            // ignore malformed line
-          }
+        const row = JSON.parse(lines[i]) as Record<string, unknown>;
+        const preview = readStringDeep(row).slice(0, 160);
+        if (preview) {
+          return preview;
         }
-        const id = basename(file).replace(/\.jsonl$/, "");
-        summaries.push({
-          id,
-          file,
-          updatedAt: fileInfo.mtime.toISOString(),
-          preview: preview || "(no text preview)",
-        });
       } catch {
-        // ignore errors for specific files
+        // ignore malformed line
       }
     }
+    return "(no text preview)";
+  } finally {
+    await handle.close();
+  }
+}
 
-    return summaries.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+async function readTranscriptSummariesInDir(transcriptDir: string, limit = 20): Promise<SessionSummary[]> {
+  const cap = clampTranscriptListLimit(limit);
+  let names: string[];
+  try {
+    names = (await readdir(transcriptDir)).filter((name) => name.endsWith(".jsonl"));
   } catch {
     return [];
   }
+
+  const ranked: Array<{ file: string; mtimeMs: number; updatedAt: string }> = [];
+  for (const name of names) {
+    const file = join(transcriptDir, name);
+    try {
+      const fileInfo = await stat(file);
+      ranked.push({ file, mtimeMs: fileInfo.mtimeMs, updatedAt: fileInfo.mtime.toISOString() });
+    } catch {
+      // ignore unreadable files
+    }
+  }
+  ranked.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const summaries: SessionSummary[] = [];
+  for (const item of ranked.slice(0, cap)) {
+    try {
+      const preview = await readTranscriptPreviewTail(item.file);
+      summaries.push({
+        id: basename(item.file).replace(/\.jsonl$/, ""),
+        file: item.file,
+        updatedAt: item.updatedAt,
+        preview,
+      });
+    } catch {
+      // ignore errors for specific files
+    }
+  }
+  return summaries;
 }
 
 /**
@@ -132,9 +205,10 @@ export async function listCursorSessionsForWorkspaceRoot(
     dirs.add(agentTranscriptDirForWorkspaceRoot(root));
   }
 
+  const cap = clampTranscriptListLimit(limit);
   const merged: SessionSummary[] = [];
   for (const dir of dirs) {
-    merged.push(...(await readTranscriptSummariesInDir(dir)));
+    merged.push(...(await readTranscriptSummariesInDir(dir, cap)));
   }
 
   const byId = new Map<string, SessionSummary>();
@@ -147,7 +221,7 @@ export async function listCursorSessionsForWorkspaceRoot(
 
   return [...byId.values()]
     .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
-    .slice(0, Math.max(1, limit));
+    .slice(0, cap);
 }
 
 /** Locate a transcript JSONL for this session id under any Cursor project dir for the workspace. */
@@ -214,6 +288,5 @@ function readStringDeep(value: unknown): string {
 
 export async function listCursorSessions(limit = 20, overrideDir?: string): Promise<SessionSummary[]> {
   const dir = getTranscriptDir(overrideDir);
-  const all = await readTranscriptSummariesInDir(dir);
-  return all.slice(0, Math.max(1, limit));
+  return readTranscriptSummariesInDir(dir, limit);
 }

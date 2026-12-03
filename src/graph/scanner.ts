@@ -337,6 +337,7 @@ export async function buildDeterministicProjectGraph(projectRoot: string): Promi
 }> {
   const root = resolve(projectRoot);
   const generatedAt = nowIso();
+  const yieldEventLoop = () => new Promise<void>((resolveYield) => setImmediate(resolveYield));
 
   const relFilesRaw: string[] = [];
   await walkFiles(root, "", relFilesRaw);
@@ -456,10 +457,12 @@ export async function buildDeterministicProjectGraph(projectRoot: string): Promi
     try {
       const info = await stat(abs);
       if (!info.isFile() || info.size > 1024 * 1024) {
+        await yieldEventLoop();
         continue;
       }
       content = await readFile(abs, "utf8");
     } catch {
+      await yieldEventLoop();
       continue;
     }
     fileContentByRel.set(rel, content);
@@ -487,6 +490,7 @@ export async function buildDeterministicProjectGraph(projectRoot: string): Promi
         updatedAt: generatedAt,
       });
     }
+    await yieldEventLoop();
   }
 
   const symbolRecords: SymbolRecord[] = [];
@@ -495,7 +499,9 @@ export async function buildDeterministicProjectGraph(projectRoot: string): Promi
 
   for (const rel of sourceFiles) {
     const content = fileContentByRel.get(rel);
+    fileContentByRel.delete(rel);
     if (!content) {
+      await yieldEventLoop();
       continue;
     }
     const funcs = extractFunctions(content);
@@ -511,6 +517,7 @@ export async function buildDeterministicProjectGraph(projectRoot: string): Promi
       nodeMap.set(fileId, fileNode);
     }
     if (funcs.length === 0) {
+      await yieldEventLoop();
       continue;
     }
     for (const fn of funcs) {
@@ -559,6 +566,7 @@ export async function buildDeterministicProjectGraph(projectRoot: string): Promi
         updatedAt: generatedAt,
       });
     }
+    await yieldEventLoop();
   }
 
   for (const rec of symbolRecords) {
@@ -682,6 +690,7 @@ export async function buildDeterministicProjectGraph(projectRoot: string): Promi
         updatedAt: generatedAt,
       });
     }
+    rec.body = "";
   }
 
   return { nodes: [...nodeMap.values()], edges: [...edgeMap.values()], generatedAt };

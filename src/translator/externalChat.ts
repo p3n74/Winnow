@@ -12,6 +12,7 @@ export async function runExternalChatCompletion(input: {
   messages: ExternalChatMessage[];
   deepseekBaseUrl?: string;
   universalBaseUrl?: string;
+  signal?: AbortSignal;
 }): Promise<string> {
   const provider = input.provider;
   const model = input.model.trim();
@@ -33,6 +34,7 @@ export async function runExternalChatCompletion(input: {
       .map((m) => ({ role: m.role, content: m.content }));
     const res = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
+      signal: input.signal,
       headers: {
         "x-api-key": key,
         "anthropic-version": "2023-06-01",
@@ -68,6 +70,7 @@ export async function runExternalChatCompletion(input: {
       encodeURIComponent(key);
     const res = await fetch(url, {
       method: "POST",
+      signal: input.signal,
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
@@ -96,6 +99,7 @@ export async function runExternalChatCompletion(input: {
   }
   const res = await fetch(`${baseUrl.replace(/\/$/, "")}/v1/chat/completions`, {
     method: "POST",
+    signal: input.signal,
     headers: {
       Authorization: `Bearer ${key}`,
       "content-type": "application/json",

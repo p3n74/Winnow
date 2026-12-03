@@ -7,6 +7,11 @@ describe("agentStartRequestSchema", () => {
     expect(agentStartRequestSchema.safeParse({ prompt: "hi", graphSeed: true }).success).toBe(true);
   });
 
+  it("rejects a session id that leaves the sessions directory", () => {
+    expect(agentStartRequestSchema.safeParse({ prompt: "hi", sessionId: "../../package" }).success).toBe(false);
+    expect(agentStartRequestSchema.safeParse({ prompt: "hi", sessionId: "1787838900103-zxugon" }).success).toBe(true);
+  });
+
   it("rejects unknown executionMode", () => {
     expect(agentStartRequestSchema.safeParse({ prompt: "hi", executionMode: "cloud" }).success).toBe(false);
   });

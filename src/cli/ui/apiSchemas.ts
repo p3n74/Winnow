@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { GraphEdge } from "../../graph/types.js";
+import { isSafeSessionId } from "../../cursor/sessionUtils.js";
 
 export const agentStartRequestSchema = z
   .object({
@@ -10,7 +11,12 @@ export const agentStartRequestSchema = z
     autonomyMode: z.boolean().optional(),
     graphSeed: z.boolean().optional(),
     planId: z.string().optional(),
-    sessionId: z.string().optional(),
+    sessionId: z
+      .string()
+      .optional()
+      .refine((value) => value === undefined || value.trim() === "" || isSafeSessionId(value), {
+        message: "invalid session id",
+      }),
     cursorSessionId: z.string().optional(),
     executionMode: z.enum(["cursor", "external"]).optional(),
     attachmentIds: z.array(z.string()).optional(),
